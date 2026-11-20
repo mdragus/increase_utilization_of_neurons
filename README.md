@@ -52,3 +52,25 @@ Each eval prints, per eval corpus and per layer:
 
 Everything is logged to `<out_dir>/log.jsonl`. The checkpoint stores the per-neuron stats on
 the training corpus, to be used later to decide which neurons to protect in the next phase.
+
+## Spare-capacity experiment
+
+`run_experiment.sh` tests whether a network with unused neurons forgets less when we protect
+the neurons earlier training already pushed gradient through:
+
+1. `net1`: N neurons per MLP layer, trained on code. Its final code loss is the target L*.
+2. `refN`: N neurons, English, then code until code loss reaches L* (no spare capacity).
+3. `net2`: 2N neurons, second half frozen, trained on English.
+4. From `net2`, train on code until L*, in four ways: everything unfrozen; English half kept frozen;
+   `--protect anchor` (loss penalty on moving previously used neurons); `--protect scale`
+   (smaller updates for previously used neurons).
+5. `summary.py` prints English perplexity before/after each code phase, the steps needed, and the
+   share of the gradient that went into previously used neurons.
+
+```bash
+./run_experiment.sh                                   # defaults: 4 layers, 256 dim, N=1024
+N_EMBD=128 N=512 ITERS=1000 ./run_experiment.sh       # smaller / faster
+```
+
+Neuron importance = accumulated squared gradient through each neuron, saved in every checkpoint
+(see `neuron_control.py`).

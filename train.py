@@ -1,16 +1,24 @@
 """
 Train the small ReLU GPT on one corpus and evaluate it on several.
 
-Phase 1 (train on English from scratch):
+Basic two-phase run:
   python train.py --data english --eval_data english,code --out_dir out/phase1
-
-Phase 2 (continue on code, watch English perplexity go up = forgetting):
   python train.py --data code --eval_data english,code --init_from out/phase1/ckpt.pt --out_dir out/phase2
 
-At every eval it prints, for each eval corpus: val loss, perplexity, and the fraction of
-dead MLP neurons (never fired on that corpus' eval tokens). With >1 eval corpus it also
-prints how much the sets of "used" neurons overlap between corpora.
-Everything is also appended to <out_dir>/log.jsonl.
+Neuron options (see neuron_control.py and run_experiment.sh):
+  --mlp_hidden N              MLP neurons per layer (default 4 * n_embd)
+  --freeze_neurons 0.5:1.0    freeze this fraction-range of neurons in every MLP for this phase
+  --zero_frozen_out           (from scratch) start the frozen neurons' output weights at 0
+  --freeze_shared             freeze everything except the MLPs (attention, embeddings, norms)
+  --protect anchor|scale --protect_lambda X
+                              protect neurons that received gradient in earlier phases
+  --stop_at_loss X            stop as soon as val loss on --data is <= X
+
+At every eval it prints, for each eval corpus: val loss, perplexity, and per layer the fraction
+of dead MLP neurons (never fired) and used ones (fire on > --used_threshold of tokens). With
+an earlier phase in the checkpoint it also prints the share of this phase's gradient that went
+into neurons the earlier phases used ("old-neuron grad share").
+Everything is appended to <out_dir>/log.jsonl; the final eval is also written to final.json.
 """
 
 import argparse
@@ -24,6 +32,7 @@ import numpy as np
 import torch
 
 from model import GPT, GPTConfig
+from neuron_control import NeuronControl
 
 
 def get_args():
@@ -38,8 +47,15 @@ def get_args():
     p.add_argument("--n_layer", type=int, default=6)
     p.add_argument("--n_head", type=int, default=6)
     p.add_argument("--n_embd", type=int, default=384)
+    p.add_argument("--mlp_hidden", type=int, default=None, help="MLP neurons per layer (default 4*n_embd)")
     p.add_argument("--block_size", type=int, default=256)
     p.add_argument("--dropout", type=float, default=0.0)
+    # neuron control
+    p.add_argument("--freeze_neurons", default=None, help="fraction range of MLP neurons to freeze, e.g. 0.5:1.0")
+    p.add_argument("--zero_frozen_out", action="store_true", help="start frozen neurons' output weights at 0")
+    p.add_argument("--freeze_shared", action="store_true", help="freeze all non-MLP parameters")
+    p.add_argument("--protect", default="none", choices=["none", "anchor", "scale"])
+    p.add_argument("--protect_lambda", type=float, default=0.0)
     # training
     p.add_argument("--batch_size", type=int, default=32)
     p.add_argument("--grad_accum", type=int, default=1)
@@ -49,6 +65,8 @@ def get_args():
     p.add_argument("--warmup_iters", type=int, default=200)
     p.add_argument("--weight_decay", type=float, default=0.1)
     p.add_argument("--grad_clip", type=float, default=1.0)
+    p.add_argument("--stop_at_loss", type=float, default=None, help="stop when val loss on --data <= this")
+    p.add_argument("--stop_check_interval", type=int, default=50)
     # eval
     p.add_argument("--eval_interval", type=int, default=250)
     p.add_argument("--eval_iters", type=int, default=50)
@@ -79,9 +97,9 @@ class Corpus:
         self.name = name
         self.path = path
 
-    def batch(self, split, batch_size, block_size, device):
+    def batch(self, split, batch_size, block_size, device, generator=None):
         data = np.memmap(os.path.join(self.path, f"{split}.bin"), dtype=np.uint16, mode="r")
-        ix = torch.randint(len(data) - block_size - 1, (batch_size,))
+        ix = torch.randint(len(data) - block_size - 1, (batch_size,), generator=generator)
         x = torch.stack([torch.from_numpy(data[i : i + block_size].astype(np.int64)) for i in ix])
         y = torch.stack([torch.from_numpy(data[i + 1 : i + 1 + block_size].astype(np.int64)) for i in ix])
         if device == "cuda":
@@ -90,53 +108,38 @@ class Corpus:
 
 
 @torch.no_grad()
+def val_loss(model, corpus, args, device, ctx, track=False):
+    """Mean val loss over args.eval_iters batches. A fixed seed makes every call use the same
+    batches, so losses are comparable across steps and runs (important for --stop_at_loss)."""
+    model.eval()
+    if track:
+        model.set_tracking(True, reset=True)
+    g = torch.Generator().manual_seed(0)
+    losses = []
+    for _ in range(args.eval_iters):
+        x, y = corpus.batch("val", args.batch_size, model.config.block_size, device, generator=g)
+        with ctx:
+            _, loss = model(x, y)
+        losses.append(loss.item())
+    if track:
+        model.set_tracking(False, reset=False)
+    model.train()
+    return sum(losses) / len(losses)
+
+
 def evaluate(model, corpora, args, device, ctx):
     """Val loss + neuron statistics on every eval corpus."""
-    model.eval()
-    results, used = {}, {}
+    results = {}
     for c in corpora:
-        model.set_tracking(True, reset=True)
-        losses = torch.zeros(args.eval_iters)
-        for k in range(args.eval_iters):
-            x, y = c.batch("val", args.batch_size, model.config.block_size, device)
-            with ctx:
-                _, loss = model(x, y)
-            losses[k] = loss.item()
-        model.set_tracking(False, reset=False)
+        loss = val_loss(model, c, args, device, ctx, track=True)
         stats = model.neuron_stats()
-        loss = losses.mean().item()
         results[c.name] = {
             "loss": loss,
             "ppl": math.exp(loss),
             "dead_frac": [float((s["fire_freq"] == 0).float().mean()) for s in stats],
             "used_frac": [float((s["fire_freq"] > args.used_threshold).float().mean()) for s in stats],
         }
-        used[c.name] = [s["fire_freq"] > args.used_threshold for s in stats]
-    # overlap (Jaccard) of used-neuron sets between corpora, per layer
-    names = list(used)
-    overlap = {}
-    for i in range(len(names)):
-        for j in range(i + 1, len(names)):
-            a, b = used[names[i]], used[names[j]]
-            overlap[f"{names[i]}|{names[j]}"] = [
-                float((x & y).sum() / max((x | y).sum(), 1)) for x, y in zip(a, b)
-            ]
-    model.train()
-    return results, overlap
-
-
-@torch.no_grad()
-def collect_neuron_stats(model, corpus, args, device, ctx):
-    """Firing frequency / mean activation per neuron on a corpus' val set (saved in the ckpt)."""
-    model.eval()
-    model.set_tracking(True, reset=True)
-    for _ in range(args.eval_iters):
-        x, _ = corpus.batch("val", args.batch_size, model.config.block_size, device)
-        with ctx:
-            model(x)
-    model.set_tracking(False, reset=False)
-    model.train()
-    return model.neuron_stats()
+    return results
 
 
 def lr_at(it, args):
@@ -168,7 +171,8 @@ def main():
     if args.init_from == "scratch":
         config = GPTConfig(
             block_size=args.block_size, vocab_size=train_corpus.meta["vocab_size"],
-            n_layer=args.n_layer, n_head=args.n_head, n_embd=args.n_embd, dropout=args.dropout,
+            n_layer=args.n_layer, n_head=args.n_head, n_embd=args.n_embd,
+            mlp_hidden=args.mlp_hidden, dropout=args.dropout,
         )
         model = GPT(config)
         history = []
@@ -178,30 +182,53 @@ def main():
         model = GPT(config)
         model.load_state_dict(ckpt["model"])
         history = ckpt.get("history", [])
-        print(f"loaded {args.init_from} (trained on {[h['data'] for h in history]})")
+        print(f"loaded {args.init_from} (earlier phases: {[h['data'] for h in history]})")
     model.to(device)
+
+    if args.freeze_shared:
+        for name, p in model.named_parameters():
+            if ".mlp." not in name:
+                p.requires_grad_(False)
+
+    # importance from all earlier phases = which neurons already had gradient pushed through them
+    prior = None
+    if history and "grad_importance" in history[-1]:
+        prior = [sum(h["grad_importance"][i] for h in history) for i in range(config.n_layer)]
+    control = NeuronControl(model, freeze=args.freeze_neurons, prior_importance=prior,
+                            protect=args.protect, lam=args.protect_lambda)
+    if args.zero_frozen_out:
+        assert args.init_from == "scratch" and args.freeze_neurons, "--zero_frozen_out needs scratch + --freeze_neurons"
+        control.zero_frozen_outputs()
+
+    n_mlp = model.mlps[0].n_neurons
     print(f"device={device} params={model.get_num_params() / 1e6:.2f}M "
-          f"(non-embedding {(model.get_num_params() - model.transformer.wte.weight.numel()) / 1e6:.2f}M)")
+          f"(non-embedding {(model.get_num_params() - model.transformer.wte.weight.numel()) / 1e6:.2f}M) "
+          f"mlp neurons/layer={n_mlp} frozen={int(control.frozen.sum())} "
+          f"trainable={sum(p.numel() for p in model.parameters() if p.requires_grad) / 1e6:.2f}M "
+          f"protect={args.protect}(lambda={args.protect_lambda})")
 
     optimizer = model.configure_optimizer(args.weight_decay, args.lr, (0.9, 0.95))
     train_model = torch.compile(model) if args.compile else model
 
-    log_path = os.path.join(args.out_dir, "log.jsonl")
-    log_f = open(log_path, "a")
+    log_f = open(os.path.join(args.out_dir, "log.jsonl"), "a")
 
-    def run_eval(it):
-        results, overlap = evaluate(model, eval_corpora, args, device, ctx)
+    def run_eval(it, extra=None):
+        results = evaluate(model, eval_corpora, args, device, ctx)
         for name, r in results.items():
             print(f"  [{name:>8}] loss {r['loss']:.4f} ppl {r['ppl']:8.2f} "
                   f"dead/layer {fmt_layers(r['dead_frac'])} used/layer {fmt_layers(r['used_frac'])}")
-        for pair, o in overlap.items():
-            print(f"  overlap {pair}: {fmt_layers(o)}")
-        log_f.write(json.dumps({"iter": it, "train_data": args.data, "eval": results, "overlap": overlap}) + "\n")
+        share = control.old_grad_share() if it > 0 else None
+        if share is not None:
+            print(f"  old-neuron grad share/layer {fmt_layers(share)}")
+        rec = {"iter": it, "train_data": args.data, "eval": results, "old_grad_share": share, **(extra or {})}
+        log_f.write(json.dumps(rec) + "\n")
         log_f.flush()
+        return results
 
     print(f"iter 0 (before training on {args.data})")
-    run_eval(0)
+    start_eval = run_eval(0)
 
+    reached, it = False, 0
     t0 = time.time()
     for it in range(1, args.max_iters + 1):
         lr = lr_at(it - 1, args)
@@ -212,23 +239,45 @@ def main():
             with ctx:
                 _, loss = train_model(x, y)
             (loss / args.grad_accum).backward()
+        control.after_backward()
         if args.grad_clip > 0:
             torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+        control.before_step()
         optimizer.step()
+        control.after_step()
         optimizer.zero_grad(set_to_none=True)
 
         if it % 50 == 0:
             dt = (time.time() - t0) / 50
             t0 = time.time()
-            print(f"iter {it}: train loss {loss.item():.4f} lr {lr:.2e} {dt * 1000:.0f}ms/iter")
-        if it % args.eval_interval == 0 or it == args.max_iters:
+            pen = control.anchor_penalty()
+            print(f"iter {it}: train loss {loss.item():.4f} lr {lr:.2e} {dt * 1000:.0f}ms/iter"
+                  + (f" anchor penalty {pen:.4f}" if args.protect == "anchor" else ""))
+        if args.stop_at_loss is not None and it % args.stop_check_interval == 0:
+            vl = val_loss(model, train_corpus, args, device, ctx)
+            if vl <= args.stop_at_loss:
+                print(f"iter {it}: val loss on {args.data} {vl:.4f} <= target {args.stop_at_loss:.4f}, stopping")
+                reached = True
+                break
+        if it % args.eval_interval == 0 and it != args.max_iters:
             print(f"iter {it} eval")
             run_eval(it)
 
-    # save the checkpoint, plus neuron stats on the training corpus (needed later to know
-    # which neurons this phase used = which neurons to protect in the next phase)
-    stats = collect_neuron_stats(model, train_corpus, args, device, ctx)
-    history = history + [{"data": args.data, "iters": args.max_iters, "neuron_stats": stats}]
+    print(f"iter {it} final eval")
+    final = run_eval(it, {"final": True, "reached_target": reached})
+    with open(os.path.join(args.out_dir, "final.json"), "w") as f:
+        json.dump({"iters": it, "train_data": args.data, "stop_at_loss": args.stop_at_loss,
+                   "reached_target": reached, "start": start_eval, "final": final,
+                   "args": vars(args)}, f, indent=2)
+
+    # neuron stats on the training corpus + the gradient importance of this phase, so a later
+    # phase knows which neurons this one used
+    val_loss(model, train_corpus, args, device, ctx, track=True)
+    history = history + [{
+        "data": args.data, "iters": it,
+        "neuron_stats": model.neuron_stats(),
+        "grad_importance": [u.cpu() for u in control.importance],
+    }]
     torch.save({"model": model.state_dict(), "config": vars(config), "history": history, "args": vars(args)},
                os.path.join(args.out_dir, "ckpt.pt"))
     print(f"saved {os.path.join(args.out_dir, 'ckpt.pt')}")

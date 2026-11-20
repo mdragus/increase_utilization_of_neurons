@@ -24,6 +24,7 @@ class GPTConfig:
     n_embd: int = 384
     dropout: float = 0.0
     bias: bool = False
+    mlp_hidden: int | None = None  # number of MLP neurons per layer; None = 4 * n_embd
 
 
 class LayerNorm(nn.Module):
@@ -65,7 +66,7 @@ class MLP(nn.Module):
 
     def __init__(self, config):
         super().__init__()
-        self.n_neurons = 4 * config.n_embd
+        self.n_neurons = config.mlp_hidden or 4 * config.n_embd
         self.c_fc = nn.Linear(config.n_embd, self.n_neurons, bias=config.bias)
         self.relu = nn.ReLU()
         self.c_proj = nn.Linear(self.n_neurons, config.n_embd, bias=config.bias)
