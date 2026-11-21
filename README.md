@@ -74,3 +74,10 @@ N_EMBD=128 N=512 ITERS=1000 ./run_experiment.sh       # smaller / faster
 
 Neuron importance = accumulated squared gradient through each neuron, saved in every checkpoint
 (see `neuron_control.py`).
+
+### Domain tags
+
+`--domain_tags` (or `TAGS=1 ./run_experiment.sh`) puts a token like `<english>` or `<code>` at
+position 0 of every training and eval window, so the model can tell the corpora apart. Use it in
+every phase of a run. `eval_tags.py` checks whether the model actually uses the tag, by scoring
+each corpus with each tag.

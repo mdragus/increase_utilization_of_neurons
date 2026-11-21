@@ -33,6 +33,8 @@ ZERO_FROZEN_OUT=${ZERO_FROZEN_OUT:-0}        # 1 = frozen half starts with outpu
 OUT=${OUT:-out/exp}
 DATA_DIR=${DATA_DIR:-data}
 EXTRA=${EXTRA:-}           # extra args for every train.py call, e.g. "--device cpu"
+TAGS=${TAGS:-0}            # 1 = prepend a <english>/<code> domain token to every window
+[ "$TAGS" = 1 ] && EXTRA="$EXTRA --domain_tags"
 
 for c in "$A" "$B"; do
   [ -f "$DATA_DIR/$c/train.bin" ] || python prepare_data.py --corpus "$c" --out_dir "$DATA_DIR"

@@ -13,6 +13,8 @@ Neuron options (see neuron_control.py and run_experiment.sh):
   --protect anchor|scale --protect_lambda X
                               protect neurons that received gradient in earlier phases
   --stop_at_loss X            stop as soon as val loss on --data is <= X
+  --domain_tags               put a domain token (<english>, <code>, ...) at position 0 of every
+                              training and eval window; the token list is kept in the checkpoint
 
 At every eval it prints, for each eval corpus: val loss, perplexity, and per layer the fraction
 of dead MLP neurons (never fired) and used ones (fire on > --used_threshold of tokens). With
@@ -56,6 +58,8 @@ def get_args():
     p.add_argument("--freeze_shared", action="store_true", help="freeze all non-MLP parameters")
     p.add_argument("--protect", default="none", choices=["none", "anchor", "scale"])
     p.add_argument("--protect_lambda", type=float, default=0.0)
+    p.add_argument("--domain_tags", action="store_true",
+                   help="prepend a per-corpus domain token to every window (must be used in every phase)")
     # training
     p.add_argument("--batch_size", type=int, default=32)
     p.add_argument("--grad_accum", type=int, default=1)
@@ -96,12 +100,18 @@ class Corpus:
             self.meta = json.load(f)
         self.name = name
         self.path = path
+        self.tag_id = None  # domain token id, set when --domain_tags is used
 
     def batch(self, split, batch_size, block_size, device, generator=None):
         data = np.memmap(os.path.join(self.path, f"{split}.bin"), dtype=np.uint16, mode="r")
-        ix = torch.randint(len(data) - block_size - 1, (batch_size,), generator=generator)
-        x = torch.stack([torch.from_numpy(data[i : i + block_size].astype(np.int64)) for i in ix])
-        y = torch.stack([torch.from_numpy(data[i + 1 : i + 1 + block_size].astype(np.int64)) for i in ix])
+        t = block_size if self.tag_id is None else block_size - 1  # leave room for the tag
+        ix = torch.randint(len(data) - t - 1, (batch_size,), generator=generator)
+        x = torch.stack([torch.from_numpy(data[i : i + t].astype(np.int64)) for i in ix])
+        y = torch.stack([torch.from_numpy(data[i + 1 : i + 1 + t].astype(np.int64)) for i in ix])
+        if self.tag_id is not None:
+            # x = [<tag>, d0 .. d_{t-1}],  y = [d0 .. d_t]: the tag predicts the first token
+            x = torch.cat([torch.full((batch_size, 1), self.tag_id, dtype=torch.long), x], dim=1)
+            y = torch.cat([x[:, 1:2], y], dim=1)
         if device == "cuda":
             return x.pin_memory().to(device, non_blocking=True), y.pin_memory().to(device, non_blocking=True)
         return x.to(device), y.to(device)
@@ -168,20 +178,40 @@ def main():
     tok_kinds = {c.meta["tokenizer"] for c in [train_corpus, *eval_corpora]}
     assert len(tok_kinds) == 1, f"all corpora must use the same tokenizer, got {tok_kinds}"
 
+    # domain tags: token ids right after the tokenizer's real vocabulary
+    # (GPT-2: 50257.. which fits in the padded 50304; bytes: 256..)
+    ckpt = None if args.init_from == "scratch" else torch.load(args.init_from, map_location="cpu", weights_only=False)
+    prev_tags = (ckpt or {}).get("domain_tags")
+    if args.domain_tags != bool(prev_tags) and ckpt is not None:
+        raise ValueError("--domain_tags must be used in every phase or in none")
+    tags = None
+    vocab_size = train_corpus.meta["vocab_size"]
+    if args.domain_tags:
+        tags = list(prev_tags or [])
+        for c in [train_corpus, *eval_corpora]:
+            if c.name not in tags:
+                tags.append(c.name)
+        base = 50257 if train_corpus.meta["tokenizer"] == "gpt2" else 256
+        for c in [train_corpus, *eval_corpora]:
+            c.tag_id = base + tags.index(c.name)
+        vocab_size = max(vocab_size, -(-(base + 16) // 64) * 64)  # room for 16 tags, multiple of 64
+        print("domain tags: " + ", ".join(f"<{n}>={base + i}" for i, n in enumerate(tags)))
+
     if args.init_from == "scratch":
         config = GPTConfig(
-            block_size=args.block_size, vocab_size=train_corpus.meta["vocab_size"],
+            block_size=args.block_size, vocab_size=vocab_size,
             n_layer=args.n_layer, n_head=args.n_head, n_embd=args.n_embd,
             mlp_hidden=args.mlp_hidden, dropout=args.dropout,
         )
         model = GPT(config)
         history = []
     else:
-        ckpt = torch.load(args.init_from, map_location="cpu", weights_only=False)
         config = GPTConfig(**ckpt["config"])
         model = GPT(config)
         model.load_state_dict(ckpt["model"])
         history = ckpt.get("history", [])
+        if tags:
+            assert base + len(tags) <= config.vocab_size, "too many domain tags for this checkpoint"
         print(f"loaded {args.init_from} (earlier phases: {[h['data'] for h in history]})")
     model.to(device)
 
@@ -278,7 +308,8 @@ def main():
         "neuron_stats": model.neuron_stats(),
         "grad_importance": [u.cpu() for u in control.importance],
     }]
-    torch.save({"model": model.state_dict(), "config": vars(config), "history": history, "args": vars(args)},
+    torch.save({"model": model.state_dict(), "config": vars(config), "history": history, "args": vars(args),
+                "domain_tags": tags},
                os.path.join(args.out_dir, "ckpt.pt"))
     print(f"saved {os.path.join(args.out_dir, 'ckpt.pt')}")
     log_f.close()
