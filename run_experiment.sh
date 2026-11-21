@@ -27,8 +27,8 @@ BATCH=${BATCH:-32}
 ITERS=${ITERS:-3000}       # training steps for net1, ref_N phase 1, net2 phase 1
 MAX_ITERS_B=${MAX_ITERS_B:-$((ITERS * 2))}   # cap for the "train on B until L*" phases
 EVAL_ITERS=${EVAL_ITERS:-40}
-ANCHOR_LAMBDAS=${ANCHOR_LAMBDAS:-"1 10"}
-SCALE_LAMBDAS=${SCALE_LAMBDAS:-"10 100"}
+ANCHOR_LAMBDAS=${ANCHOR_LAMBDAS-"1 10"}
+SCALE_LAMBDAS=${SCALE_LAMBDAS-"10 100"}        # set to "" to skip; same for ANCHOR_LAMBDAS
 ZERO_FROZEN_OUT=${ZERO_FROZEN_OUT:-0}        # 1 = frozen half starts with output weights 0
 OUT=${OUT:-out/exp}
 DATA_DIR=${DATA_DIR:-data}
