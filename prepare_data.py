@@ -2,13 +2,14 @@
 Download a corpus, tokenize it, and write data/<name>/{train,val}.bin plus meta.json.
 
 Corpora (streamed from Hugging Face, only the first --max_tokens are kept):
-  english : roneneldan/TinyStories   (simple English; small models learn it well)
-  spanish : wikimedia/wikipedia 20231101.es
-  code    : codeparrot/codeparrot-clean-valid (Python)
+  english      : roneneldan/TinyStories                 (simple English; small models learn it well)
+  english_wiki : wikimedia/wikipedia 20231101.en        (English Wikipedia)
+  spanish      : wikimedia/wikipedia 20231101.es        (Spanish Wikipedia)
+  code         : codeparrot/codeparrot-clean-valid      (Python)
 
 Examples:
-  python prepare_data.py --corpus english --max_tokens 20_000_000
-  python prepare_data.py --corpus code    --max_tokens 20_000_000
+  python prepare_data.py --corpus english_wiki --max_tokens 200_000_000
+  python prepare_data.py --corpus spanish      --max_tokens 200_000_000
   python prepare_data.py --corpus mytext --text_file some.txt   # any local text file
 """
 
@@ -22,6 +23,7 @@ from tokenizer import Tokenizer
 
 CORPORA = {
     "english": ("roneneldan/TinyStories", None, "text"),
+    "english_wiki": ("wikimedia/wikipedia", "20231101.en", "text"),
     "spanish": ("wikimedia/wikipedia", "20231101.es", "text"),
     "code": ("codeparrot/codeparrot-clean-valid", None, "content"),
 }
@@ -44,9 +46,21 @@ def iter_documents(args):
         yield ex[field]
 
 
+def encode_batch(tok, docs):
+    if tok.kind == "gpt2":
+        seqs = tok.enc.encode_ordinary_batch(docs, num_threads=os.cpu_count() or 4)
+    else:
+        seqs = [tok.encode(d) for d in docs]
+    out = []
+    for s in seqs:
+        out.append(np.asarray(s, dtype=tok.dtype))
+        out.append(np.array([tok.eot], dtype=tok.dtype))
+    return np.concatenate(out) if out else np.zeros(0, dtype=tok.dtype)
+
+
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--corpus", required=True, help="english | spanish | code | any name with --text_file")
+    p.add_argument("--corpus", required=True, help=f"{' | '.join(CORPORA)} | any name with --text_file")
     p.add_argument("--text_file", default=None, help="use a local text file instead of downloading")
     p.add_argument("--tokenizer", default="gpt2", choices=["gpt2", "bytes"])
     p.add_argument("--max_tokens", type=int, default=20_000_000)
@@ -58,19 +72,29 @@ def main():
         p.error(f"--corpus must be one of {list(CORPORA)} unless --text_file is given")
 
     tok = Tokenizer(args.tokenizer)
-    ids: list[int] = []
-    n_docs = 0
+    chunks, n_tokens, n_docs, batch = [], 0, 0, []
+    next_report = 10_000_000
     for doc in iter_documents(args):
-        ids.extend(tok.encode(doc))
-        ids.append(tok.eot)
-        n_docs += 1
-        if n_docs % 5000 == 0:
-            print(f"{n_docs} docs, {len(ids):,} tokens")
-        if len(ids) >= args.max_tokens:
+        batch.append(doc)
+        if len(batch) < 1000:
+            continue
+        arr = encode_batch(tok, batch)
+        chunks.append(arr)
+        n_tokens += len(arr)
+        n_docs += len(batch)
+        batch = []
+        if n_tokens >= next_report:
+            print(f"{n_docs:,} docs, {n_tokens:,} tokens")
+            next_report += 10_000_000
+        if n_tokens >= args.max_tokens:
             break
-    ids = ids[: args.max_tokens]
+    if batch and n_tokens < args.max_tokens:
+        arr = encode_batch(tok, batch)
+        chunks.append(arr)
+        n_tokens += len(arr)
+        n_docs += len(batch)
+    arr = np.concatenate(chunks)[: args.max_tokens]
 
-    arr = np.array(ids, dtype=tok.dtype)
     n_val = max(int(len(arr) * args.val_fraction), 4096)
     out = os.path.join(args.out_dir, args.corpus)
     os.makedirs(out, exist_ok=True)
@@ -79,7 +103,7 @@ def main():
     with open(os.path.join(out, "meta.json"), "w") as f:
         json.dump({"tokenizer": args.tokenizer, "vocab_size": tok.vocab_size, "n_docs": n_docs,
                    "train_tokens": len(arr) - n_val, "val_tokens": n_val}, f, indent=2)
-    print(f"wrote {out}: {len(arr) - n_val:,} train / {n_val:,} val tokens from {n_docs} docs")
+    print(f"wrote {out}: {len(arr) - n_val:,} train / {n_val:,} val tokens from {n_docs:,} docs")
 
 
 if __name__ == "__main__":

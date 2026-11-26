@@ -81,3 +81,21 @@ Neuron importance = accumulated squared gradient through each neuron, saved in e
 position 0 of every training and eval window, so the model can tell the corpora apart. Use it in
 every phase of a run. `eval_tags.py` checks whether the model actually uses the tag, by scoring
 each corpus with each tag.
+
+## RTX 4090 experiments (English Wikipedia → Spanish Wikipedia)
+
+```bash
+./scripts/exp1_frozen_half.sh   # 2N neurons, half frozen for English; then Spanish without / with the loss
+./scripts/exp2_unfrozen.sh      # 2N neurons, all trainable for English; then Spanish without / with the loss
+python compare_prompts.py       # same random English + Spanish prompt to the 4 Spanish-phase checkpoints
+./scripts/run_all_4090.sh       # all of the above
+```
+
+Settings live in `scripts/common_4090.sh` and can be overridden from the environment
+(e.g. `EPOCHS_ES=2 LAMBDA=10 ./scripts/exp1_frozen_half.sh`). Defaults: 200M tokens per corpus,
+1 epoch per phase, 8 layers, 512 dim, 4096 MLP neurons per layer, context 512, 32k tokens per step,
+anchor loss with lambda 1. Finished runs are skipped, so a script can be re-run after an interruption.
+Results: `out/exp1_frozen_half/` and `out/exp2_unfrozen/`, with a summary table printed at the end.
+
+Perplexities of English and Spanish are not comparable with each other (the GPT-2 tokenizer splits
+Spanish into more tokens); compare each language before vs after the Spanish phase.

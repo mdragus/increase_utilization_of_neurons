@@ -64,6 +64,8 @@ def get_args():
     p.add_argument("--batch_size", type=int, default=32)
     p.add_argument("--grad_accum", type=int, default=1)
     p.add_argument("--max_iters", type=int, default=5000)
+    p.add_argument("--epochs", type=float, default=None,
+                   help="train for this many passes over --data's train tokens (overrides --max_iters)")
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--min_lr", type=float, default=1e-4)
     p.add_argument("--warmup_iters", type=int, default=200)
@@ -74,6 +76,8 @@ def get_args():
     # eval
     p.add_argument("--eval_interval", type=int, default=250)
     p.add_argument("--eval_iters", type=int, default=50)
+    p.add_argument("--final_eval_iters", type=int, default=None,
+                   help="batches for the final eval (default: --eval_iters); more = more precise")
     p.add_argument("--used_threshold", type=float, default=0.01,
                    help="a neuron counts as 'used' on a corpus if it fires on > this fraction of tokens")
     # system
@@ -169,6 +173,9 @@ def main():
     device = pick_device(args.device)
     os.makedirs(args.out_dir, exist_ok=True)
 
+    if device == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
     use_bf16 = device == "cuda" and torch.cuda.is_bf16_supported()
     ctx = torch.autocast(device_type="cuda", dtype=torch.bfloat16) if use_bf16 else nullcontext()
 
@@ -237,6 +244,12 @@ def main():
           f"trainable={sum(p.numel() for p in model.parameters() if p.requires_grad) / 1e6:.2f}M "
           f"protect={args.protect}(lambda={args.protect_lambda})")
 
+    if args.epochs is not None:
+        tokens_per_iter = args.batch_size * config.block_size * args.grad_accum
+        args.max_iters = max(1, math.ceil(args.epochs * train_corpus.meta["train_tokens"] / tokens_per_iter))
+        print(f"{args.epochs} epochs of {train_corpus.meta['train_tokens']:,} tokens = {args.max_iters} iters "
+              f"({tokens_per_iter:,} tokens/iter)")
+
     optimizer = model.configure_optimizer(args.weight_decay, args.lr, (0.9, 0.95))
     train_model = torch.compile(model) if args.compile else model
 
@@ -294,6 +307,8 @@ def main():
             run_eval(it)
 
     print(f"iter {it} final eval")
+    if args.final_eval_iters:
+        args.eval_iters = args.final_eval_iters
     final = run_eval(it, {"final": True, "reached_target": reached})
     with open(os.path.join(args.out_dir, "final.json"), "w") as f:
         json.dump({"iters": it, "train_data": args.data, "stop_at_loss": args.stop_at_loss,
@@ -309,7 +324,7 @@ def main():
         "grad_importance": [u.cpu() for u in control.importance],
     }]
     torch.save({"model": model.state_dict(), "config": vars(config), "history": history, "args": vars(args),
-                "domain_tags": tags},
+                "domain_tags": tags, "tokenizer": train_corpus.meta["tokenizer"]},
                os.path.join(args.out_dir, "ckpt.pt"))
     print(f"saved {os.path.join(args.out_dir, 'ckpt.pt')}")
     log_f.close()
