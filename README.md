@@ -99,3 +99,26 @@ Results: `out/exp1_frozen_half/` and `out/exp2_unfrozen/`, with a summary table 
 
 Perplexities of English and Spanish are not comparable with each other (the GPT-2 tokenizer splits
 Spanish into more tokens); compare each language before vs after the Spanish phase.
+
+## Experiment 3: optimizers and whole-network protection
+
+```bash
+./scripts/exp3_protection.sh    # needs the English checkpoint from exp1_frozen_half.sh
+```
+
+Starts from the English checkpoint (`BASE`, default experiment 1's) and trains Spanish with nothing
+frozen: AdamW, Muon, Shampoo, Shampoo with English memory, and the anchor loss on MLP neurons,
+attention heads and token embeddings (with AdamW and with Muon). It ends with
+`compare_matched.py`, which compares the runs at equal Spanish perplexity.
+
+New pieces:
+
+- `optim.py`: `--optimizer muon|shampoo` for the hidden matrices (Q, K, V handled separately);
+  embeddings, norms and the output layer stay on AdamW. Updates are scaled to AdamW's typical
+  size, so the learning rate schedule and weight decay are shared.
+- `compute_memory.py`: from a trained checkpoint, the importance of every unit (MLP neuron,
+  attention head, token, position) and the Shampoo statistics of every hidden matrix on a task.
+- `protection.py`: `--protect anchor --protect_units mlp,attn,emb --importance_from memory.pt`.
+- `--memory memory.pt --memory_weight X` (Shampoo): directions the earlier task used get small
+  steps; `--shampoo_root 2` (or 1) makes that stronger than standard Shampoo's 4.
+- Logs now split dead/used neuron fractions into neurons earlier phases used ("old") and the rest.

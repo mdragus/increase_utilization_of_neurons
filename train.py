@@ -11,7 +11,12 @@ Neuron options (see neuron_control.py and run_experiment.sh):
   --zero_frozen_out           (from scratch) start the frozen neurons' output weights at 0
   --freeze_shared             freeze everything except the MLPs (attention, embeddings, norms)
   --protect anchor|scale --protect_lambda X
-                              protect neurons that received gradient in earlier phases
+                              protect units that received gradient in earlier phases
+  --protect_units mlp,attn,emb  which units the anchor covers (default mlp); attn/emb need
+                              --importance_from <memory.pt> from compute_memory.py
+  --optimizer adamw|muon|shampoo  optimizer for the hidden matrices (others always AdamW)
+  --memory <memory.pt> --memory_weight X
+                              Shampoo only: start with the earlier task's gradient statistics
   --stop_at_loss X            stop as soon as val loss on --data is <= X
   --domain_tags               put a domain token (<english>, <code>, ...) at position 0 of every
                               training and eval window; the token list is kept in the checkpoint
@@ -35,6 +40,8 @@ import torch
 
 from model import GPT, GPTConfig
 from neuron_control import NeuronControl
+from optim import build_optimizers
+from protection import UnitAnchor, build_units
 
 
 def get_args():
@@ -58,6 +65,16 @@ def get_args():
     p.add_argument("--freeze_shared", action="store_true", help="freeze all non-MLP parameters")
     p.add_argument("--protect", default="none", choices=["none", "anchor", "scale"])
     p.add_argument("--protect_lambda", type=float, default=0.0)
+    p.add_argument("--protect_units", default="mlp", help="anchor units: comma list of mlp, attn, emb")
+    p.add_argument("--importance_from", default=None,
+                   help="memory.pt from compute_memory.py (default: MLP importance from the training history)")
+    p.add_argument("--optimizer", default="adamw", choices=["adamw", "muon", "shampoo"])
+    p.add_argument("--precond_every", type=int, default=100, help="Shampoo: recompute inverse roots every N steps")
+    p.add_argument("--shampoo_root", type=int, default=4,
+                   help="Shampoo: precondition with L^(-1/root) and R^(-1/root); 4 is standard, 2 is stronger")
+    p.add_argument("--memory", default=None, help="Shampoo: memory.pt whose matrix stats seed the preconditioner")
+    p.add_argument("--memory_weight", type=float, default=0.0,
+                   help="Shampoo: weight of the earlier task's statistics vs this task's (shapes normalized)")
     p.add_argument("--domain_tags", action="store_true",
                    help="prepend a per-corpus domain token to every window (must be used in every phase)")
     # training
@@ -141,18 +158,30 @@ def val_loss(model, corpus, args, device, ctx, track=False):
     return sum(losses) / len(losses)
 
 
-def evaluate(model, corpora, args, device, ctx):
-    """Val loss + neuron statistics on every eval corpus."""
+def evaluate(model, corpora, args, device, ctx, control=None):
+    """Val loss + neuron statistics on every eval corpus. With an earlier phase, dead/used
+    fractions are also split into neurons that phase used ("old") and the rest ("new")."""
     results = {}
     for c in corpora:
         loss = val_loss(model, c, args, device, ctx, track=True)
         stats = model.neuron_stats()
-        results[c.name] = {
+        r = {
             "loss": loss,
             "ppl": math.exp(loss),
             "dead_frac": [float((s["fire_freq"] == 0).float().mean()) for s in stats],
             "used_frac": [float((s["fire_freq"] > args.used_threshold).float().mean()) for s in stats],
         }
+        if control is not None and control.prior is not None:
+            for part in ("old", "new"):
+                fr_dead, fr_used = [], []
+                for l, s in enumerate(stats):
+                    m = control.old_mask(l)
+                    m = m if part == "old" else ~m
+                    f = s["fire_freq"][m]
+                    fr_dead.append(float((f == 0).float().mean()) if len(f) else 0.0)
+                    fr_used.append(float((f > args.used_threshold).float().mean()) if len(f) else 0.0)
+                r[f"dead_frac_{part}"], r[f"used_frac_{part}"] = fr_dead, fr_used
+        results[c.name] = r
     return results
 
 
@@ -232,7 +261,22 @@ def main():
     if history and "grad_importance" in history[-1]:
         prior = [sum(h["grad_importance"][i] for h in history) for i in range(config.n_layer)]
     control = NeuronControl(model, freeze=args.freeze_neurons, prior_importance=prior,
-                            protect=args.protect, lam=args.protect_lambda)
+                            protect="scale" if args.protect == "scale" else "none", lam=args.protect_lambda)
+    anchor = None
+    if args.protect == "anchor":
+        if args.importance_from:
+            importance = torch.load(args.importance_from, map_location="cpu", weights_only=False)["importance"]
+        else:
+            assert set(args.protect_units.split(",")) == {"mlp"}, \
+                "attn/emb protection needs --importance_from (run compute_memory.py)"
+            assert prior is not None, "--protect anchor needs a checkpoint with importance from an earlier phase"
+            importance = {f"mlp.h{l}": u for l, u in enumerate(prior)}
+        anchor = UnitAnchor(build_units(model, args.protect_units), importance, args.protect_lambda)
+    memory = None
+    if args.memory:
+        assert args.optimizer == "shampoo", "--memory is for --optimizer shampoo"
+        memory = torch.load(args.memory, map_location="cpu", weights_only=False)["stats"]
+        assert memory, f"{args.memory} has no matrix stats (was it made with --no_stats?)"
     if args.zero_frozen_out:
         assert args.init_from == "scratch" and args.freeze_neurons, "--zero_frozen_out needs scratch + --freeze_neurons"
         control.zero_frozen_outputs()
@@ -242,7 +286,8 @@ def main():
           f"(non-embedding {(model.get_num_params() - model.transformer.wte.weight.numel()) / 1e6:.2f}M) "
           f"mlp neurons/layer={n_mlp} frozen={int(control.frozen.sum())} "
           f"trainable={sum(p.numel() for p in model.parameters() if p.requires_grad) / 1e6:.2f}M "
-          f"protect={args.protect}(lambda={args.protect_lambda})")
+          f"protect={args.protect}(lambda={args.protect_lambda}, units={args.protect_units if args.protect == 'anchor' else 'mlp'}) "
+          f"optimizer={args.optimizer}" + (f" memory_weight={args.memory_weight}" if memory else ""))
 
     if args.epochs is not None:
         tokens_per_iter = args.batch_size * config.block_size * args.grad_accum
@@ -250,16 +295,21 @@ def main():
         print(f"{args.epochs} epochs of {train_corpus.meta['train_tokens']:,} tokens = {args.max_iters} iters "
               f"({tokens_per_iter:,} tokens/iter)")
 
-    optimizer = model.configure_optimizer(args.weight_decay, args.lr, (0.9, 0.95))
+    optimizers = build_optimizers(model, args.optimizer, args.lr, args.weight_decay, memory=memory,
+                                  memory_weight=args.memory_weight, precond_every=args.precond_every,
+                                  shampoo_root=args.shampoo_root)
     train_model = torch.compile(model) if args.compile else model
 
     log_f = open(os.path.join(args.out_dir, "log.jsonl"), "a")
 
     def run_eval(it, extra=None):
-        results = evaluate(model, eval_corpora, args, device, ctx)
+        results = evaluate(model, eval_corpora, args, device, ctx, control)
         for name, r in results.items():
             print(f"  [{name:>8}] loss {r['loss']:.4f} ppl {r['ppl']:8.2f} "
                   f"dead/layer {fmt_layers(r['dead_frac'])} used/layer {fmt_layers(r['used_frac'])}")
+            if "dead_frac_old" in r:
+                print(f"  {'':>10} dead/layer old neurons {fmt_layers(r['dead_frac_old'])} "
+                      f"new neurons {fmt_layers(r['dead_frac_new'])}")
         share = control.old_grad_share() if it > 0 else None
         if share is not None:
             print(f"  old-neuron grad share/layer {fmt_layers(share)}")
@@ -275,27 +325,31 @@ def main():
     t0 = time.time()
     for it in range(1, args.max_iters + 1):
         lr = lr_at(it - 1, args)
-        for g in optimizer.param_groups:
-            g["lr"] = lr
+        for opt in optimizers:
+            for g in opt.param_groups:
+                g["lr"] = lr
         for _ in range(args.grad_accum):
             x, y = train_corpus.batch("train", args.batch_size, config.block_size, device)
             with ctx:
                 _, loss = train_model(x, y)
             (loss / args.grad_accum).backward()
-        control.after_backward()
+        control.after_backward()  # records this task's gradient per neuron, masks frozen neurons
+        if anchor is not None:
+            anchor.add_grad()
         if args.grad_clip > 0:
             torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
         control.before_step()
-        optimizer.step()
+        for opt in optimizers:
+            opt.step()
         control.after_step()
-        optimizer.zero_grad(set_to_none=True)
+        for opt in optimizers:
+            opt.zero_grad(set_to_none=True)
 
         if it % 50 == 0:
             dt = (time.time() - t0) / 50
             t0 = time.time()
-            pen = control.anchor_penalty()
             print(f"iter {it}: train loss {loss.item():.4f} lr {lr:.2e} {dt * 1000:.0f}ms/iter"
-                  + (f" anchor penalty {pen:.4f}" if args.protect == "anchor" else ""))
+                  + (f" anchor penalty {anchor.penalty():.4f}" if anchor is not None else ""))
         if args.stop_at_loss is not None and it % args.stop_check_interval == 0:
             vl = val_loss(model, train_corpus, args, device, ctx)
             if vl <= args.stop_at_loss:
