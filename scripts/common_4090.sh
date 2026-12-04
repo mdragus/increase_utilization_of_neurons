@@ -36,7 +36,7 @@ COMPILE=${COMPILE:-1}
 EXTRA=${EXTRA:-}
 
 for c in "$A" "$B"; do
-  [ -f "$DATA_DIR/$c/train.bin" ] || python prepare_data.py --corpus "$c" --max_tokens "$MAX_TOKENS" --out_dir "$DATA_DIR"
+  [ -f "$DATA_DIR/$c/meta.json" ] || python prepare_data.py --corpus "$c" --max_tokens "$MAX_TOKENS" --out_dir "$DATA_DIR"
 done
 
 MODEL="--n_layer $N_LAYER --n_head $N_HEAD --n_embd $N_EMBD --block_size $BLOCK --mlp_hidden $((2 * N))"

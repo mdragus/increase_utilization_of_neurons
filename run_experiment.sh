@@ -37,7 +37,7 @@ TAGS=${TAGS:-0}            # 1 = prepend a <english>/<code> domain token to ever
 [ "$TAGS" = 1 ] && EXTRA="$EXTRA --domain_tags"
 
 for c in "$A" "$B"; do
-  [ -f "$DATA_DIR/$c/train.bin" ] || python prepare_data.py --corpus "$c" --out_dir "$DATA_DIR"
+  [ -f "$DATA_DIR/$c/meta.json" ] || python prepare_data.py --corpus "$c" --out_dir "$DATA_DIR"
 done
 
 MODEL="--n_layer $N_LAYER --n_head $N_HEAD --n_embd $N_EMBD --block_size $BLOCK"

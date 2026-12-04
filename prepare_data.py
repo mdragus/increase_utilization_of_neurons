@@ -16,6 +16,7 @@ Examples:
 import argparse
 import json
 import os
+import sys
 
 import numpy as np
 
@@ -108,3 +109,9 @@ def main():
 
 if __name__ == "__main__":
     main()
+    # Exit right away: when we stop reading a Hugging Face stream early, its download threads are
+    # still alive and Python can crash while shutting them down ("PyGILState_Release ... finalizing"),
+    # which would make the experiment scripts stop even though the data was written fine.
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0)
