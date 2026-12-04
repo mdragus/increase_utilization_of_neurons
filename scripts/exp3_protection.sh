@@ -26,7 +26,7 @@ PRECOND_EVERY=${PRECOND_EVERY:-200}
 UNITS=${UNITS:-mlp,attn,emb}
 
 [ -f "$BASE" ] || { echo "missing $BASE: run scripts/exp1_frozen_half.sh first (or set BASE=...)"; exit 1; }
-[ -f "$MEM" ] || python compute_memory.py --ckpt "$BASE" --data $A --data_dir $DATA_DIR --out "$MEM"
+[ -f "$MEM" ] || python compute_memory.py --ckpt "$BASE" --data $A --data_dir $DATA_DIR --out "$MEM" --batch_size $BATCH
 
 SP="--data $B --init_from $BASE --epochs $EPOCHS_ES --eval_interval 250"
 SH="--optimizer shampoo --precond_every $PRECOND_EVERY --shampoo_root $SHAMPOO_ROOT"

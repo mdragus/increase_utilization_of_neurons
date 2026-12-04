@@ -45,10 +45,14 @@ COMMON="--data_dir $DATA_DIR --eval_data $A,$B --batch_size $BATCH --grad_accum 
 [ "$COMPILE" = 1 ] && COMMON="$COMMON --compile"
 LOSS="--protect $PROTECT --protect_lambda $LAMBDA"
 
-run() {  # run <out_dir> <args...>: skips runs that already finished, so a script can be resumed
+run() {  # run <out_dir> <args...>: skips runs that already finished, so a script can be resumed.
+  # A failed run (e.g. out of memory) is reported and the script moves on to the next run; it has
+  # no ckpt.pt, so re-running the script retries it.
   local out=$1; shift
   if [ -f "$out/ckpt.pt" ]; then echo "== $out: done, skipping"; return; fi
   echo "== $out"
   mkdir -p "$out"
-  python train.py --out_dir "$out" $COMMON "$@" 2>&1 | tee "$out/train.txt"
+  if ! python train.py --out_dir "$out" $COMMON "$@" 2>&1 | tee "$out/train.txt"; then
+    echo "== $out FAILED (see $out/train.txt), continuing with the next run" | tee -a "${FAILED_LOG:-out/failed_runs.txt}"
+  fi
 }
