@@ -122,3 +122,14 @@ New pieces:
 - `--memory memory.pt --memory_weight X` (Shampoo): directions the earlier task used get small
   steps; `--shampoo_root 2` (or 1) makes that stronger than standard Shampoo's 4.
 - Logs now split dead/used neuron fractions into neurons earlier phases used ("old") and the rest.
+
+### Language-selective neurons
+
+Every eval with two corpora now classifies each MLP neuron by how often it fires on each:
+selective for one corpus (used there and firing >= 10x more often, `--selectivity_ratio`),
+shared, rarely used, or dead, split into old/new neurons after a first phase. For existing
+checkpoints:
+
+```bash
+python neuron_selectivity.py out/exp1_frozen_half/*/ckpt.pt
+```

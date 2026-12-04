@@ -97,6 +97,8 @@ def get_args():
                    help="batches for the final eval (default: --eval_iters); more = more precise")
     p.add_argument("--used_threshold", type=float, default=0.01,
                    help="a neuron counts as 'used' on a corpus if it fires on > this fraction of tokens")
+    p.add_argument("--selectivity_ratio", type=float, default=10.0,
+                   help="a used neuron is selective for a corpus if it fires this many times more often on it")
     # system
     p.add_argument("--device", default="auto", help="auto | cpu | cuda | mps")
     p.add_argument("--compile", action="store_true")
@@ -162,9 +164,11 @@ def evaluate(model, corpora, args, device, ctx, control=None):
     """Val loss + neuron statistics on every eval corpus. With an earlier phase, dead/used
     fractions are also split into neurons that phase used ("old") and the rest ("new")."""
     results = {}
+    fire = {}  # corpus -> per-layer firing frequency of every neuron, for selectivity()
     for c in corpora:
         loss = val_loss(model, c, args, device, ctx, track=True)
         stats = model.neuron_stats()
+        fire[c.name] = [s["fire_freq"] for s in stats]
         r = {
             "loss": loss,
             "ppl": math.exp(loss),
@@ -182,7 +186,60 @@ def evaluate(model, corpora, args, device, ctx, control=None):
                     fr_used.append(float((f > args.used_threshold).float().mean()) if len(f) else 0.0)
                 r[f"dead_frac_{part}"], r[f"used_frac_{part}"] = fr_dead, fr_used
         results[c.name] = r
-    return results
+    sel = None
+    if len(corpora) >= 2:
+        a, b = corpora[0].name, corpora[1].name
+        masks = None
+        if control is not None and control.prior is not None:
+            masks = [control.old_mask(l) for l in range(len(fire[a]))]
+        sel = selectivity(fire[a], fire[b], a, b, args.used_threshold, args.selectivity_ratio, masks)
+    return results, sel
+
+
+SEL_CATEGORIES = ("selective_a", "selective_b", "shared", "rare", "dead")
+
+
+def selectivity(freq_a, freq_b, a, b, used_threshold=0.01, ratio=10.0, old_masks=None):
+    """Classify every MLP neuron by how often it fires on corpus a vs corpus b. Per layer, fractions of:
+      selective_a : used on a (fires on > used_threshold of a's tokens) and fires >= ratio x more often on a
+      selective_b : the same for b
+      shared      : used on at least one corpus, firing rates within a factor of `ratio`
+      rare        : fires somewhere, but on <= used_threshold of the tokens of both corpora
+      dead        : never fires on either corpus
+    With old_masks (neurons an earlier phase used), also the same fractions within old and new neurons."""
+    out = {"a": a, "b": b, "ratio": ratio}
+    parts = {"all": None}
+    if old_masks is not None:
+        parts.update({"old": old_masks, "new": [~m for m in old_masks]})
+    for part, masks in parts.items():
+        res = {k: [] for k in SEL_CATEGORIES}
+        for l, (fa, fb) in enumerate(zip(freq_a, freq_b)):
+            if masks is not None:
+                fa, fb = fa[masks[l]], fb[masks[l]]
+            n = max(len(fa), 1)
+            dead = (fa == 0) & (fb == 0)
+            used = (fa > used_threshold) | (fb > used_threshold)
+            sel_a = used & (fa >= ratio * fb) & (fa > used_threshold)
+            sel_b = used & (fb >= ratio * fa) & (fb > used_threshold)
+            cats = {"selective_a": sel_a, "selective_b": sel_b, "shared": used & ~sel_a & ~sel_b,
+                    "rare": ~used & ~dead, "dead": dead}
+            for k, m in cats.items():
+                res[k].append(float(m.sum()) / n)
+        out[part] = res
+    return out
+
+
+def print_selectivity(sel, indent="  "):
+    labels = {"selective_a": f"{sel['a']}-selective", "selective_b": f"{sel['b']}-selective",
+              "shared": "shared", "rare": "rare", "dead": "dead"}
+    print(f"{indent}neurons/layer by firing rate ({sel['a']} vs {sel['b']}, >= {sel['ratio']:g}x = selective):")
+    for part in ("all", "old", "new"):
+        if part not in sel:
+            continue
+        head = {"all": "all neurons", "old": "old neurons", "new": "new neurons"}[part]
+        print(f"{indent}  {head}")
+        for k in SEL_CATEGORIES:
+            print(f"{indent}    {labels[k]:<24} {fmt_layers(sel[part][k])}")
 
 
 def lr_at(it, args):
@@ -303,17 +360,20 @@ def main():
     log_f = open(os.path.join(args.out_dir, "log.jsonl"), "a")
 
     def run_eval(it, extra=None):
-        results = evaluate(model, eval_corpora, args, device, ctx, control)
+        results, sel = evaluate(model, eval_corpora, args, device, ctx, control)
         for name, r in results.items():
             print(f"  [{name:>8}] loss {r['loss']:.4f} ppl {r['ppl']:8.2f} "
                   f"dead/layer {fmt_layers(r['dead_frac'])} used/layer {fmt_layers(r['used_frac'])}")
             if "dead_frac_old" in r:
                 print(f"  {'':>10} dead/layer old neurons {fmt_layers(r['dead_frac_old'])} "
                       f"new neurons {fmt_layers(r['dead_frac_new'])}")
+        if sel is not None:
+            print_selectivity(sel)
         share = control.old_grad_share() if it > 0 else None
         if share is not None:
             print(f"  old-neuron grad share/layer {fmt_layers(share)}")
-        rec = {"iter": it, "train_data": args.data, "eval": results, "old_grad_share": share, **(extra or {})}
+        rec = {"iter": it, "train_data": args.data, "eval": results, "selectivity": sel,
+               "old_grad_share": share, **(extra or {})}
         log_f.write(json.dumps(rec) + "\n")
         log_f.flush()
         return results
