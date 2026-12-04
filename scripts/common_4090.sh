@@ -3,6 +3,7 @@
 # environment, e.g.   EPOCHS_ES=2 LAMBDA=10 ./scripts/exp1_frozen_half.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
+export PYTHONUNBUFFERED=1   # print progress immediately, even when piped through tee
 
 A=${A:-english_wiki}         # first language (the one we don't want to forget)
 B=${B:-spanish}              # second language

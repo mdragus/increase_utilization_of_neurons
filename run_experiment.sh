@@ -15,6 +15,7 @@
 # Every setting can be overridden from the environment, e.g.
 #   N_LAYER=4 N_EMBD=128 N=512 ITERS=1000 ./run_experiment.sh
 set -euo pipefail
+export PYTHONUNBUFFERED=1   # print progress immediately, even when piped through tee
 
 A=${A:-english}            # first task (should not be forgotten)
 B=${B:-code}               # second task
