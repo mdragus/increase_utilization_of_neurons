@@ -61,7 +61,8 @@ for path in args.ckpts:
               "shared": "shared", "rare": "rare", "dead": "dead"}
     for part in ("all", "old", "new"):
         if part in sel:
-            print(f"  {part} neurons" + ("" if part == "all" else " (used / not used by the first phase)"))
+            desc = {"all": "", "old": " (used by the first phase)", "new": " (not used by the first phase)"}[part]
+            print(f"  {part} neurons{desc}")
             for k in SEL_CATEGORIES:
                 print(f"    {labels[k]:<24} {fmt_layers(sel[part][k])}")
     summary.append((path, {k: sum(v) / len(v) for k, v in sel["all"].items()}))
