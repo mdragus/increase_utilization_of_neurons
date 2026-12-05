@@ -33,13 +33,19 @@ for d in args.runs:
         if args.old in e and args.new in e:
             pts.append((r["iter"], e[args.new]["ppl"], e[args.old]["ppl"]))
     if pts:
-        curves[os.path.basename(os.path.normpath(d))] = pts
+        curves[os.path.normpath(d)] = pts
+
+# label runs by their folder name, plus the parent folder when two runs share a name
+base = {k: os.path.basename(k) for k in curves}
+dupes = {v for v in base.values() if list(base.values()).count(v) > 1}
+curves = {(os.path.join(os.path.basename(os.path.dirname(k)), base[k]) if base[k] in dupes else base[k]): v
+          for k, v in curves.items()}
 
 if not curves:
     raise SystemExit("no runs with logs found")
 target = args.target or max(pts[-1][1] for pts in curves.values())
 print(f"target {args.new} perplexity: {target:.2f}\n")
-print(f"{'run':<34} {'step':>7} {args.old + ' ppl':>18} {'final ' + args.new:>14} {'final ' + args.old:>18}")
+print(f"{'run':<40} {'step':>7} {args.old + ' ppl':>18} {'final ' + args.new:>14} {'final ' + args.old:>18}")
 rows = []
 for name, pts in curves.items():
     hit = None
@@ -53,5 +59,5 @@ for name, pts in curves.items():
 rows.sort(key=lambda r: r[1][1] if r[1] else float("inf"))
 for name, hit, last in rows:
     step, old = (f"{hit[0]:.0f}", f"{hit[1]:.1f}") if hit else ("never", "-")
-    print(f"{name:<34} {step:>7} {old:>18} {last[1]:>14.2f} {last[2]:>18.1f}")
+    print(f"{name:<40} {step:>7} {old:>18} {last[1]:>14.2f} {last[2]:>18.1f}")
 print(f"\nlower '{args.old} ppl' = less forgetting for the same amount of {args.new} learned")
