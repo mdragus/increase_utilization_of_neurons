@@ -123,6 +123,28 @@ New pieces:
   steps; `--shampoo_root 2` (or 1) makes that stronger than standard Shampoo's 4.
 - Logs now split dead/used neuron fractions into neurons earlier phases used ("old") and the rest.
 
+## Experiment 4: spare attention heads and per-kind protection
+
+```bash
+./scripts/exp4_spare_heads.sh
+```
+
+Phase 1 learns English with half the MLP neurons **and** the last 20% of attention heads frozen
+(`FREEZE_HEADS=0.8:1.0`, `--freeze_heads`). Frozen units get importance 0 in English's memory
+(`compute_memory.py` reads the checkpoint's freeze settings; `--keep_frozen_importance` turns this
+off), so in phase 2 Spanish has untouched heads to repurpose instead of rewriting English's.
+Phase 2 (Spanish, nothing frozen): `adamw`, `anchor_all`, and `anchor_attn<X>`, the anchor loss with
+lambda X for attention heads only (`--protect_lambda_attn X`; also `--protect_lambda_mlp`,
+`--protect_lambda_emb`). Default runs: `adamw anchor_all anchor_attn0.1 anchor_attn10`.
+
+Per-kind lambdas on an existing English checkpoint, without frozen heads:
+
+```bash
+BASE=out/m130_exp1/1_english_wiki/ckpt.pt OUT=out/m130_exp4 RUNS="anchor_attn0.1 anchor_attn10" ./scripts/exp4_spare_heads.sh
+```
+
+(`exp3_protection.sh` also takes `LAMBDA_MLP`, `LAMBDA_ATTN`, `LAMBDA_EMB`.)
+
 ### Language-selective neurons
 
 Every eval with two corpora now classifies each MLP neuron by how often it fires on each:

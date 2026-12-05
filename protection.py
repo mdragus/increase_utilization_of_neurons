@@ -75,9 +75,11 @@ def build_units(model, which="mlp,attn,emb"):
 
 
 class UnitAnchor:
-    def __init__(self, groups, importance, lam):
-        """importance: {group key: tensor of per-unit importance}. Groups without one are skipped."""
+    def __init__(self, groups, importance, lam, lam_by_kind=None):
+        """importance: {group key: tensor of per-unit importance}. Groups without one are skipped.
+        lam_by_kind: optional {"mlp" | "attn" | "emb": lambda} overriding `lam` for that kind of unit."""
         self.lam = lam
+        self.lam_by_kind = {k: v for k, v in (lam_by_kind or {}).items() if v is not None}
         self.groups, self.u, self.start = [], {}, {}
         for g in groups:
             if g.key not in importance:
@@ -91,21 +93,71 @@ class UnitAnchor:
         missing = [g.key for g in groups if g.key not in importance]
         if missing:
             print(f"anchor: no importance for {missing}, these are not protected")
-        print(f"anchor: protecting {[g.key for g in self.groups]} with lambda={lam}")
+        kinds = sorted({self._kind(g) for g in self.groups})
+        print("anchor: protecting " + ", ".join(f"{k} (lambda={self._lam(k)})" for k in kinds)
+              + f" in {len(self.groups)} groups")
+
+    @staticmethod
+    def _kind(g):
+        return g.key.split(".")[0]
+
+    def _lam(self, kind):
+        return self.lam_by_kind.get(kind, self.lam)
 
     @torch.no_grad()
     def add_grad(self):
         """Add the anchor's gradient to .grad (call after the task gradient was recorded)."""
         for g in self.groups:
             u = self.u[g.key]
+            lam = self._lam(self._kind(g))
             for p, _, expand in g.members:
                 if p.grad is not None:
-                    p.grad.add_((2 * self.lam * expand(u)).to(p.dtype) * (p - self.start[id(p)]))
+                    p.grad.add_((2 * lam * expand(u)).to(p.dtype) * (p - self.start[id(p)]))
 
     @torch.no_grad()
     def penalty(self):
         total = 0.0
         for g in self.groups:
             d = g.per_unit(lambda p: (p - self.start[id(p)]).pow(2))
-            total += float((d * self.u[g.key]).sum())
-        return self.lam * total
+            total += self._lam(self._kind(g)) * float((d * self.u[g.key]).sum())
+        return total
+
+
+class HeadFreeze:
+    """Freeze a fraction-range of attention heads in every layer for one phase (like
+    --freeze_neurons for MLP neurons): their Q/K/V rows and output-projection columns get no
+    gradient and are restored after every optimizer step (so weight decay can't shrink them)."""
+
+    def __init__(self, model, spec):
+        from neuron_control import parse_range
+        H = model.config.n_head
+        lo, hi = parse_range(spec, H)
+        self.heads = list(range(lo, hi))
+        self.groups = [g for g in build_units(model, "attn")]
+        dev = self.groups[0].members[0][0].device
+        v = torch.zeros(H, device=dev)
+        v[lo:hi] = 1
+        # per member: mask of frozen entries, and the phase-start values
+        self.masks = [[(p, expand(v).expand_as(p).bool()) for p, _, expand in g.members] for g in self.groups]
+        self.start = {id(p): p.detach().clone() for g in self.groups for p, _, _ in g.members}
+
+    def zero_outputs(self):
+        """Set the frozen heads' output-projection columns to 0, so they add nothing to the residual stream."""
+        with torch.no_grad():
+            for block, g in zip(self.masks, self.groups):
+                p, m = block[1]  # attention c_proj.weight
+                p[m] = 0
+                self.start[id(p)][m] = 0
+
+    @torch.no_grad()
+    def after_backward(self):
+        for block in self.masks:
+            for p, m in block:
+                if p.grad is not None:
+                    p.grad[m] = 0
+
+    @torch.no_grad()
+    def after_step(self):
+        for block in self.masks:
+            for p, m in block:
+                p[m] = self.start[id(p)][m]

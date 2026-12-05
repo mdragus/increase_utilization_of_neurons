@@ -8,7 +8,8 @@ Basic two-phase run:
 Neuron options (see neuron_control.py and run_experiment.sh):
   --mlp_hidden N              MLP neurons per layer (default 4 * n_embd)
   --freeze_neurons 0.5:1.0    freeze this fraction-range of neurons in every MLP for this phase
-  --zero_frozen_out           (from scratch) start the frozen neurons' output weights at 0
+  --freeze_heads 0.8:1.0      freeze this fraction-range of attention heads in every layer for this phase
+  --zero_frozen_out           (from scratch) start the frozen neurons'/heads' output weights at 0
   --freeze_shared             freeze everything except the MLPs (attention, embeddings, norms)
   --protect anchor|scale --protect_lambda X
                               protect units that received gradient in earlier phases
@@ -41,7 +42,7 @@ import torch
 from model import GPT, GPTConfig
 from neuron_control import NeuronControl
 from optim import build_optimizers
-from protection import UnitAnchor, build_units
+from protection import HeadFreeze, UnitAnchor, build_units
 
 
 def get_args():
@@ -61,10 +62,14 @@ def get_args():
     p.add_argument("--dropout", type=float, default=0.0)
     # neuron control
     p.add_argument("--freeze_neurons", default=None, help="fraction range of MLP neurons to freeze, e.g. 0.5:1.0")
-    p.add_argument("--zero_frozen_out", action="store_true", help="start frozen neurons' output weights at 0")
+    p.add_argument("--freeze_heads", default=None, help="fraction range of attention heads to freeze, e.g. 0.8:1.0")
+    p.add_argument("--zero_frozen_out", action="store_true", help="start frozen neurons'/heads' output weights at 0")
     p.add_argument("--freeze_shared", action="store_true", help="freeze all non-MLP parameters")
     p.add_argument("--protect", default="none", choices=["none", "anchor", "scale"])
     p.add_argument("--protect_lambda", type=float, default=0.0)
+    for kind in ("mlp", "attn", "emb"):
+        p.add_argument(f"--protect_lambda_{kind}", type=float, default=None,
+                       help=f"anchor strength for {kind} units (default: --protect_lambda)")
     p.add_argument("--protect_units", default="mlp", help="anchor units: comma list of mlp, attn, emb")
     p.add_argument("--importance_from", default=None,
                    help="memory.pt from compute_memory.py (default: MLP importance from the training history)")
@@ -328,20 +333,27 @@ def main():
                 "attn/emb protection needs --importance_from (run compute_memory.py)"
             assert prior is not None, "--protect anchor needs a checkpoint with importance from an earlier phase"
             importance = {f"mlp.h{l}": u for l, u in enumerate(prior)}
-        anchor = UnitAnchor(build_units(model, args.protect_units), importance, args.protect_lambda)
+        anchor = UnitAnchor(build_units(model, args.protect_units), importance, args.protect_lambda,
+                            {k: getattr(args, f"protect_lambda_{k}") for k in ("mlp", "attn", "emb")})
+    head_freeze = HeadFreeze(model, args.freeze_heads) if args.freeze_heads else None
     memory = None
     if args.memory:
         assert args.optimizer == "shampoo", "--memory is for --optimizer shampoo"
         memory = torch.load(args.memory, map_location="cpu", weights_only=False)["stats"]
         assert memory, f"{args.memory} has no matrix stats (was it made with --no_stats?)"
     if args.zero_frozen_out:
-        assert args.init_from == "scratch" and args.freeze_neurons, "--zero_frozen_out needs scratch + --freeze_neurons"
-        control.zero_frozen_outputs()
+        assert args.init_from == "scratch" and (args.freeze_neurons or args.freeze_heads), \
+            "--zero_frozen_out needs scratch + --freeze_neurons or --freeze_heads"
+        if args.freeze_neurons:
+            control.zero_frozen_outputs()
+        if head_freeze is not None:
+            head_freeze.zero_outputs()
 
     n_mlp = model.mlps[0].n_neurons
     print(f"device={device} params={model.get_num_params() / 1e6:.2f}M "
           f"(non-embedding {(model.get_num_params() - model.transformer.wte.weight.numel()) / 1e6:.2f}M) "
           f"mlp neurons/layer={n_mlp} frozen={int(control.frozen.sum())} "
+          + (f"frozen heads/layer={len(head_freeze.heads)}/{config.n_head} " if head_freeze else "") +
           f"trainable={sum(p.numel() for p in model.parameters() if p.requires_grad) / 1e6:.2f}M "
           f"protect={args.protect}(lambda={args.protect_lambda}, units={args.protect_units if args.protect == 'anchor' else 'mlp'}) "
           f"optimizer={args.optimizer}" + (f" memory_weight={args.memory_weight}" if memory else ""))
@@ -394,6 +406,8 @@ def main():
                 _, loss = train_model(x, y)
             (loss / args.grad_accum).backward()
         control.after_backward()  # records this task's gradient per neuron, masks frozen neurons
+        if head_freeze is not None:
+            head_freeze.after_backward()
         if anchor is not None:
             anchor.add_grad()
         if args.grad_clip > 0:
@@ -402,6 +416,8 @@ def main():
         for opt in optimizers:
             opt.step()
         control.after_step()
+        if head_freeze is not None:
+            head_freeze.after_step()
         for opt in optimizers:
             opt.zero_grad(set_to_none=True)
 

@@ -32,6 +32,9 @@ p.add_argument("--out", required=True)
 p.add_argument("--batches", type=int, default=200)
 p.add_argument("--batch_size", type=int, default=32)
 p.add_argument("--no_stats", action="store_true", help="only per-unit importance, no Shampoo matrices")
+p.add_argument("--keep_frozen_importance", action="store_true",
+               help="keep the importance of MLP neurons / heads that were frozen while the checkpoint was "
+                    "trained (default: set it to 0, so they count as free capacity for the next task)")
 p.add_argument("--device", default="auto")
 args = p.parse_args()
 
@@ -72,6 +75,20 @@ for i in range(args.batches):
             stats[name]["R"] += gr.T @ gr
     if (i + 1) % 50 == 0:
         print(f"{i + 1}/{args.batches} batches, loss {loss.item():.3f}")
+
+# units frozen during the checkpoint's own training never learned the task: mark them free
+ck_args = ckpt.get("args") or {}
+if not args.keep_frozen_importance:
+    from neuron_control import parse_range
+    for key, spec_name, n in (("mlp", "freeze_neurons", model.mlps[0].n_neurons),
+                              ("attn", "freeze_heads", model.config.n_head)):
+        spec = ck_args.get(spec_name)
+        if spec:
+            lo, hi = parse_range(spec, n)
+            for k in importance:
+                if k.startswith(key + "."):
+                    importance[k][lo:hi] = 0
+            print(f"{spec_name}={spec}: importance of {key} units {lo}:{hi} set to 0 in every layer")
 
 out = {
     "importance": {k: (v / args.batches).cpu() for k, v in importance.items()},
