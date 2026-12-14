@@ -145,6 +145,23 @@ BASE=out/m130_exp1/1_english_wiki/ckpt.pt OUT=out/m130_exp4 RUNS="anchor_attn0.1
 
 (`exp3_protection.sh` also takes `LAMBDA_MLP`, `LAMBDA_ATTN`, `LAMBDA_EMB`.)
 
+## Experiment 5: baselines and seeds
+
+```bash
+BASE=out/m130_exp1/1_english_wiki/ckpt.pt OUT=out/m130_exp5 ./scripts/exp5_baselines.sh
+```
+
+From the same English checkpoint, Spanish with nothing frozen:
+
+- `ewc<L>`: Elastic Weight Consolidation, `--protect ewc`. A per-weight importance (diagonal
+  Fisher, `compute_memory.py --fisher`) pulls important weights back to their English values.
+  Our anchor is the per-unit version of this. The Fisher is normalized to mean 1 over the whole
+  network and is dominated by the token embeddings, so hidden weights need a large lambda
+  (`EWC_LAMBDAS`, default `1 10 100`).
+- `replay<F>`: plain fine-tuning with a share F of every batch taken from English
+  (`--replay_data english_wiki --replay_frac F`, rounded to whole rows).
+- `adamw_seed<S>`, `anchor_all_seed<S>`: the exp3 runs with other data-order seeds (`SEEDS`).
+
 ### Language-selective neurons
 
 Every eval with two corpora now classifies each MLP neuron by how often it fires on each:

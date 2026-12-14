@@ -42,7 +42,7 @@ import torch
 from model import GPT, GPTConfig
 from neuron_control import NeuronControl
 from optim import build_optimizers
-from protection import HeadFreeze, UnitAnchor, build_units
+from protection import EWC, HeadFreeze, UnitAnchor, build_units
 
 
 def get_args():
@@ -65,7 +65,9 @@ def get_args():
     p.add_argument("--freeze_heads", default=None, help="fraction range of attention heads to freeze, e.g. 0.8:1.0")
     p.add_argument("--zero_frozen_out", action="store_true", help="start frozen neurons'/heads' output weights at 0")
     p.add_argument("--freeze_shared", action="store_true", help="freeze all non-MLP parameters")
-    p.add_argument("--protect", default="none", choices=["none", "anchor", "scale"])
+    p.add_argument("--protect", default="none", choices=["none", "anchor", "scale", "ewc"],
+                   help="anchor: per-unit loss (--importance_from); ewc: per-weight loss (--importance_from "
+                        "a compute_memory.py --fisher file); scale: smaller updates for used MLP neurons")
     p.add_argument("--protect_lambda", type=float, default=0.0)
     for kind in ("mlp", "attn", "emb"):
         p.add_argument(f"--protect_lambda_{kind}", type=float, default=None,
@@ -73,6 +75,8 @@ def get_args():
     p.add_argument("--protect_units", default="mlp", help="anchor units: comma list of mlp, attn, emb")
     p.add_argument("--importance_from", default=None,
                    help="memory.pt from compute_memory.py (default: MLP importance from the training history)")
+    p.add_argument("--replay_data", default=None, help="mix rows of this corpus into every batch (replay)")
+    p.add_argument("--replay_frac", type=float, default=0.05, help="share of each batch taken from --replay_data")
     p.add_argument("--optimizer", default="adamw", choices=["adamw", "muon", "shampoo"])
     p.add_argument("--precond_every", type=int, default=100, help="Shampoo: recompute inverse roots every N steps")
     p.add_argument("--shampoo_root", type=int, default=4,
@@ -335,7 +339,19 @@ def main():
             importance = {f"mlp.h{l}": u for l, u in enumerate(prior)}
         anchor = UnitAnchor(build_units(model, args.protect_units), importance, args.protect_lambda,
                             {k: getattr(args, f"protect_lambda_{k}") for k in ("mlp", "attn", "emb")})
+    if args.protect == "ewc":
+        assert args.importance_from, "--protect ewc needs --importance_from (compute_memory.py --fisher)"
+        fisher = torch.load(args.importance_from, map_location="cpu", weights_only=False).get("fisher")
+        assert fisher, f"{args.importance_from} has no Fisher: make it with compute_memory.py --fisher"
+        anchor = EWC(model, fisher, args.protect_lambda)
     head_freeze = HeadFreeze(model, args.freeze_heads) if args.freeze_heads else None
+    replay, n_replay = None, 0
+    if args.replay_data:
+        replay = Corpus(args.data_dir, args.replay_data)
+        replay.tag_id = getattr(next((c for c in eval_corpora if c.name == args.replay_data), None), "tag_id", None)
+        n_replay = max(1, round(args.replay_frac * args.batch_size))
+        print(f"replay: {n_replay} of {args.batch_size} rows per batch from {args.replay_data} "
+              f"({100 * n_replay / args.batch_size:.1f}%)")
     memory = None
     if args.memory:
         assert args.optimizer == "shampoo", "--memory is for --optimizer shampoo"
@@ -355,7 +371,7 @@ def main():
           f"mlp neurons/layer={n_mlp} frozen={int(control.frozen.sum())} "
           + (f"frozen heads/layer={len(head_freeze.heads)}/{config.n_head} " if head_freeze else "") +
           f"trainable={sum(p.numel() for p in model.parameters() if p.requires_grad) / 1e6:.2f}M "
-          f"protect={args.protect}(lambda={args.protect_lambda}, units={args.protect_units if args.protect == 'anchor' else 'mlp'}) "
+          f"protect={args.protect}(lambda={args.protect_lambda}, units={ {'anchor': args.protect_units, 'ewc': 'weights'}.get(args.protect, 'mlp')}) "
           f"optimizer={args.optimizer}" + (f" memory_weight={args.memory_weight}" if memory else ""))
 
     if args.epochs is not None:
@@ -402,6 +418,9 @@ def main():
                 g["lr"] = lr
         for _ in range(args.grad_accum):
             x, y = train_corpus.batch("train", args.batch_size, config.block_size, device)
+            if replay is not None:
+                xr, yr = replay.batch("train", n_replay, config.block_size, device)
+                x, y = torch.cat([xr, x[n_replay:]]), torch.cat([yr, y[n_replay:]])
             with ctx:
                 _, loss = train_model(x, y)
             (loss / args.grad_accum).backward()

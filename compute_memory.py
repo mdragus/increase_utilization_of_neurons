@@ -32,6 +32,8 @@ p.add_argument("--out", required=True)
 p.add_argument("--batches", type=int, default=200)
 p.add_argument("--batch_size", type=int, default=32)
 p.add_argument("--no_stats", action="store_true", help="only per-unit importance, no Shampoo matrices")
+p.add_argument("--fisher", action="store_true",
+               help="also save the per-weight Fisher (mean squared gradient) for train.py --protect ewc")
 p.add_argument("--keep_frozen_importance", action="store_true",
                help="keep the importance of MLP neurons / heads that were frozen while the checkpoint was "
                     "trained (default: set it to 0, so they count as free capacity for the next task)")
@@ -56,6 +58,7 @@ groups = build_units(model, "mlp,attn,emb")
 blocks = [] if args.no_stats else matrix_blocks(model)
 importance = {g.key: torch.zeros(g.n_units, device=device) for g in groups}
 stats = {}
+fisher = {n: torch.zeros_like(prm, dtype=torch.float32) for n, prm in model.named_parameters()} if args.fisher else {}
 g_gen = torch.Generator().manual_seed(1)
 for i in range(args.batches):
     x, y = corpus.batch("train", args.batch_size, model.config.block_size, device, generator=g_gen)
@@ -66,6 +69,9 @@ for i in range(args.batches):
     with torch.no_grad():
         for g in groups:
             importance[g.key] += g.per_unit(lambda p: None if p.grad is None else p.grad.pow(2))
+        for n, prm in model.named_parameters():
+            if n in fisher and prm.grad is not None:
+                fisher[n] += prm.grad.float().pow(2)
         for name, prm, sl in blocks:
             gr = get_block(prm.grad, sl).float()
             if name not in stats:
@@ -93,6 +99,7 @@ if not args.keep_frozen_importance:
 out = {
     "importance": {k: (v / args.batches).cpu() for k, v in importance.items()},
     "stats": {k: {s: (m / args.batches).cpu() for s, m in v.items()} for k, v in stats.items()},
+    "fisher": {k: (v / args.batches).cpu() for k, v in fisher.items()},
     "source_ckpt": args.ckpt, "data": args.data, "batches": args.batches,
 }
 torch.save(out, args.out)

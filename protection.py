@@ -161,3 +161,38 @@ class HeadFreeze:
         for block in self.masks:
             for p, m in block:
                 p[m] = self.start[id(p)][m]
+
+
+class EWC:
+    """Elastic Weight Consolidation (Kirkpatrick et al. 2017), the per-WEIGHT version of the
+    anchor: lambda * sum_weights F * (w - w_start)^2, with F = the earlier task's mean squared
+    gradient per weight (diagonal Fisher, from compute_memory.py --fisher). F is normalized to
+    mean 1 over the whole network, so lambda is on the same scale as the anchor's."""
+
+    def __init__(self, model, fisher, lam):
+        self.lam = lam
+        self.params, self.F, self.start = [], {}, {}
+        total, count = 0.0, 0
+        for name, p in model.named_parameters():
+            if name in fisher:
+                f = fisher[name].to(p.device).float()
+                self.params.append(p)
+                self.F[id(p)] = f
+                self.start[id(p)] = p.detach().clone()
+                total, count = total + float(f.sum()), count + f.numel()
+        mean = total / max(count, 1)
+        for k in self.F:
+            self.F[k] = self.F[k] / mean if mean > 0 else self.F[k]
+        missing = [n for n, _ in model.named_parameters() if n not in fisher]
+        print(f"ewc: lambda={lam}, {len(self.params)} tensors"
+              + (f", no Fisher for {missing}" if missing else ""))
+
+    @torch.no_grad()
+    def add_grad(self):
+        for p in self.params:
+            if p.grad is not None:
+                p.grad.add_((2 * self.lam * self.F[id(p)] * (p - self.start[id(p)])).to(p.grad.dtype))
+
+    @torch.no_grad()
+    def penalty(self):
+        return sum(self.lam * float((self.F[id(p)] * (p - self.start[id(p)]).pow(2)).sum()) for p in self.params)
