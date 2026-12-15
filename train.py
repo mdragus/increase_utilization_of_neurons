@@ -73,6 +73,8 @@ def get_args():
         p.add_argument(f"--protect_lambda_{kind}", type=float, default=None,
                        help=f"anchor strength for {kind} units (default: --protect_lambda)")
     p.add_argument("--protect_units", default="mlp", help="anchor units: comma list of mlp, attn, emb")
+    p.add_argument("--uniform_importance", action="store_true",
+                   help="anchor control: give every unit the same importance (plain L2 pull to the start)")
     p.add_argument("--importance_from", default=None,
                    help="memory.pt from compute_memory.py (default: MLP importance from the training history)")
     p.add_argument("--replay_data", default=None, help="mix rows of this corpus into every batch (replay)")
@@ -337,7 +339,11 @@ def main():
                 "attn/emb protection needs --importance_from (run compute_memory.py)"
             assert prior is not None, "--protect anchor needs a checkpoint with importance from an earlier phase"
             importance = {f"mlp.h{l}": u for l, u in enumerate(prior)}
-        anchor = UnitAnchor(build_units(model, args.protect_units), importance, args.protect_lambda,
+        units = build_units(model, args.protect_units)
+        if args.uniform_importance:  # same pull on every unit: tests whether the importance matters
+            importance = {g.key: torch.ones(g.n_units) for g in units if g.key in importance}
+            print("anchor: uniform importance (control run)")
+        anchor = UnitAnchor(units, importance, args.protect_lambda,
                             {k: getattr(args, f"protect_lambda_{k}") for k in ("mlp", "attn", "emb")})
     if args.protect == "ewc":
         assert args.importance_from, "--protect ewc needs --importance_from (compute_memory.py --fisher)"

@@ -5,6 +5,9 @@
 #   ewc<L>            Elastic Weight Consolidation: per-WEIGHT importance (diagonal Fisher) with
 #                     lambda L. Our anchor is the per-UNIT version of this. (EWC_LAMBDAS)
 #   replay<F>         plain fine-tuning with a share F of every batch taken from English (REPLAY_FRACS)
+#   anchor_uniform<L> the anchor with the SAME importance for every unit (lambda L): the control
+#                     showing whether picking the important units matters, or only slowing down
+#                     all learning (UNIFORM_LAMBDAS)
 #   adamw_seed<S>     plain fine-tuning, another data-order seed (SEEDS)
 #   anchor_all_seed<S> anchor on MLP neurons, heads and embeddings, another seed (SEEDS)
 #
@@ -15,7 +18,8 @@ BASE=${BASE:-out/exp1_frozen_half/1_${A}/ckpt.pt}
 OUT=${OUT:-out/exp5_baselines}
 MEM=${MEM:-$(dirname "$BASE")/memory.pt}
 FISHER=${FISHER:-$(dirname "$BASE")/fisher.pt}
-RUNS=${RUNS:-"ewc replay seeds"}
+RUNS=${RUNS:-"ewc replay uniform seeds"}
+UNIFORM_LAMBDAS=${UNIFORM_LAMBDAS:-"$LAMBDA"}
 EWC_LAMBDAS=${EWC_LAMBDAS:-"1 10 100"}
 REPLAY_FRACS=${REPLAY_FRACS:-"0.05 0.2"}   # rounded to whole rows: with BATCH=16, 1 row = 6.25%
 SEEDS=${SEEDS:-"2 3"}
@@ -35,6 +39,13 @@ for r in $RUNS; do
     replay)
       for f in $REPLAY_FRACS; do
         run $OUT/replay$f $SP --replay_data $A --replay_frac $f; names+=(replay$f)
+      done ;;
+    uniform)
+      [ -f "$MEM" ] || python compute_memory.py --ckpt "$BASE" --data $A --data_dir $DATA_DIR --out "$MEM" \
+                         --batch_size $BATCH --no_stats
+      for l in $UNIFORM_LAMBDAS; do
+        run $OUT/anchor_uniform$l $SP --protect anchor --protect_lambda $l --protect_units $UNITS \
+            --importance_from "$MEM" --uniform_importance; names+=(anchor_uniform$l)
       done ;;
     seeds)
       [ -f "$MEM" ] || python compute_memory.py --ckpt "$BASE" --data $A --data_dir $DATA_DIR --out "$MEM" \

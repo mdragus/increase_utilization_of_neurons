@@ -160,6 +160,9 @@ From the same English checkpoint, Spanish with nothing frozen:
   (`EWC_LAMBDAS`, default `1 10 100`).
 - `replay<F>`: plain fine-tuning with a share F of every batch taken from English
   (`--replay_data english_wiki --replay_frac F`, rounded to whole rows).
+- `anchor_uniform<L>`: the control. The same anchor, but every unit gets the same importance
+  (`--uniform_importance`; at equal lambda the total pull is the same, only where it lands differs).
+  If it matches `anchor_all`, picking the important units doesn't matter, only slowing learning does.
 - `adamw_seed<S>`, `anchor_all_seed<S>`: the exp3 runs with other data-order seeds (`SEEDS`).
 
 ### Language-selective neurons
