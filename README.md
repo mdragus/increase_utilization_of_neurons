@@ -163,6 +163,13 @@ From the same English checkpoint, Spanish with nothing frozen:
 - `anchor_uniform<L>`: the control. The same anchor, but every unit gets the same importance
   (`--uniform_importance`; at equal lambda the total pull is the same, only where it lands differs).
   If it matches `anchor_all`, picking the important units doesn't matter, only slowing learning does.
+- `usage<L>` (protection 2, `--usage_lambda L`): every MLP neuron has a cost proportional to the
+  gradient it has accumulated (earlier phases from the checkpoint history, plus this phase as it
+  goes; `--usage_no_accumulate` freezes it at the earlier phases). The loss adds cost x activation,
+  so firing well-trained neurons is expensive and new learning should move to untrained ones.
+  Toy test: in some layers new neurons take over, but in others the model lowers the cost by
+  silencing old neurons on every input, which rewrites them. `usage_anchor<L>` adds the anchor to
+  hold the old neurons in place.
 - `adamw_seed<S>`, `anchor_all_seed<S>`: the exp3 runs with other data-order seeds (`SEEDS`).
 
 ### Language-selective neurons

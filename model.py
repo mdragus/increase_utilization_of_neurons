@@ -76,6 +76,9 @@ class MLP(nn.Module):
         self.register_buffer("fire_count", torch.zeros(self.n_neurons), persistent=False)
         self.register_buffer("act_sum", torch.zeros(self.n_neurons), persistent=False)
         self.n_tokens = 0
+        # usage cost per neuron (protection 2, set by protection.UsagePenalty); off unless use_cost
+        self.use_cost = False
+        self.register_buffer("usage_cost", torch.zeros(self.n_neurons), persistent=False)
 
     def reset_stats(self):
         self.fire_count.zero_()
@@ -90,7 +93,8 @@ class MLP(nn.Module):
                 self.fire_count += (flat > 0).sum(0).float()
                 self.act_sum += flat.sum(0).float()
                 self.n_tokens += flat.shape[0]
-        return self.dropout(self.c_proj(h))
+        pen = (h * self.usage_cost.to(h.dtype)).float().mean() if (self.use_cost and self.training) else None
+        return self.dropout(self.c_proj(h)), pen
 
 
 class Block(nn.Module):
@@ -103,8 +107,8 @@ class Block(nn.Module):
 
     def forward(self, x):
         x = x + self.attn(self.ln_1(x))
-        x = x + self.mlp(self.ln_2(x))
-        return x
+        out, pen = self.mlp(self.ln_2(x))
+        return x + out, pen
 
 
 class GPT(nn.Module):
@@ -171,13 +175,17 @@ class GPT(nn.Module):
         assert t <= self.config.block_size
         pos = torch.arange(0, t, dtype=torch.long, device=idx.device)
         x = self.transformer.drop(self.transformer.wte(idx) + self.transformer.wpe(pos))
+        usage = 0.0
         for block in self.transformer.h:
-            x = block(x)
+            x, pen = block(x)
+            if pen is not None:
+                usage = usage + pen
         x = self.transformer.ln_f(x)
         logits = self.lm_head(x)
         loss = None
         if targets is not None:
             loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1))
+            loss = loss + usage  # usage cost of MLP neurons (protection 2), 0 unless enabled
         return logits, loss
 
     def configure_optimizer(self, weight_decay, learning_rate, betas):

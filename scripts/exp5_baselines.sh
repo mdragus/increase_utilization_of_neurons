@@ -8,6 +8,10 @@
 #   anchor_uniform<L> the anchor with the SAME importance for every unit (lambda L): the control
 #                     showing whether picking the important units matters, or only slowing down
 #                     all learning (UNIFORM_LAMBDAS)
+#   usage<L>          protection 2: activating an MLP neuron costs L x its accumulated gradient
+#                     (English + Spanish so far), so Spanish prefers neurons nothing trained much
+#   usage_anchor<L>   the same plus the anchor (LAMBDA), so old neurons can't simply be silenced
+#                     (USAGE_LAMBDAS for both)
 #   adamw_seed<S>     plain fine-tuning, another data-order seed (SEEDS)
 #   anchor_all_seed<S> anchor on MLP neurons, heads and embeddings, another seed (SEEDS)
 #
@@ -20,6 +24,7 @@ MEM=${MEM:-$(dirname "$BASE")/memory.pt}
 FISHER=${FISHER:-$(dirname "$BASE")/fisher.pt}
 RUNS=${RUNS:-"ewc replay uniform seeds"}
 UNIFORM_LAMBDAS=${UNIFORM_LAMBDAS:-"$LAMBDA"}
+USAGE_LAMBDAS=${USAGE_LAMBDAS:-"1 10"}
 EWC_LAMBDAS=${EWC_LAMBDAS:-"1 10 100"}
 REPLAY_FRACS=${REPLAY_FRACS:-"0.05 0.2"}   # rounded to whole rows: with BATCH=16, 1 row = 6.25%
 SEEDS=${SEEDS:-"2 3"}
@@ -46,6 +51,15 @@ for r in $RUNS; do
       for l in $UNIFORM_LAMBDAS; do
         run $OUT/anchor_uniform$l $SP --protect anchor --protect_lambda $l --protect_units $UNITS \
             --importance_from "$MEM" --uniform_importance; names+=(anchor_uniform$l)
+      done ;;
+    usage)
+      for l in $USAGE_LAMBDAS; do run $OUT/usage$l $SP --usage_lambda $l; names+=(usage$l); done ;;
+    usage_anchor)
+      [ -f "$MEM" ] || python compute_memory.py --ckpt "$BASE" --data $A --data_dir $DATA_DIR --out "$MEM" \
+                         --batch_size $BATCH --no_stats
+      for l in $USAGE_LAMBDAS; do
+        run $OUT/usage_anchor$l $SP --usage_lambda $l --protect anchor --protect_lambda $LAMBDA \
+            --protect_units $UNITS --importance_from "$MEM"; names+=(usage_anchor$l)
       done ;;
     seeds)
       [ -f "$MEM" ] || python compute_memory.py --ckpt "$BASE" --data $A --data_dir $DATA_DIR --out "$MEM" \

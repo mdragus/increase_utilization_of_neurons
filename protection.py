@@ -196,3 +196,30 @@ class EWC:
     @torch.no_grad()
     def penalty(self):
         return sum(self.lam * float((self.F[id(p)] * (p - self.start[id(p)]).pow(2)).sum()) for p in self.params)
+
+
+class UsagePenalty:
+    """Protection 2: make it expensive to route activation through neurons that already received
+    a lot of gradient, so new learning prefers neurons that have not been optimized much.
+
+    Every MLP neuron has an accumulated gradient G (squared gradient summed over all training
+    steps: earlier phases from the checkpoint history, plus this phase as it goes). Its cost is
+    lambda * G / mean(G of its layer), and the loss adds  mean over tokens and neurons of
+    cost * activation. Unlike the anchor, this does not pull weights back to old values: it
+    charges for *using* a neuron, and the price keeps rising for neurons this phase relies on."""
+
+    def __init__(self, model, control, prior=None, lam=1.0, accumulate=True):
+        self.mlps, self.control, self.lam, self.accumulate = model.mlps, control, lam, accumulate
+        self.G0 = [(p.float().to(m.usage_cost.device) if p is not None else torch.zeros_like(m.usage_cost))
+                   for p, m in zip(prior or [None] * len(self.mlps), self.mlps)]
+        for m in self.mlps:
+            m.use_cost = True
+        self.update()
+
+    @torch.no_grad()
+    def update(self):
+        """Recompute the costs; call after control.after_backward() (which accumulates this phase's G)."""
+        for i, m in enumerate(self.mlps):
+            G = self.G0[i] + (self.control.importance[i] if self.accumulate else 0)
+            mean = G.mean()
+            m.usage_cost.copy_(self.lam * G / mean if mean > 0 else torch.zeros_like(G))

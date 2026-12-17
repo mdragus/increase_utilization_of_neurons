@@ -42,7 +42,7 @@ import torch
 from model import GPT, GPTConfig
 from neuron_control import NeuronControl
 from optim import build_optimizers
-from protection import EWC, HeadFreeze, UnitAnchor, build_units
+from protection import EWC, HeadFreeze, UnitAnchor, UsagePenalty, build_units
 
 
 def get_args():
@@ -77,6 +77,11 @@ def get_args():
                    help="anchor control: give every unit the same importance (plain L2 pull to the start)")
     p.add_argument("--importance_from", default=None,
                    help="memory.pt from compute_memory.py (default: MLP importance from the training history)")
+    p.add_argument("--usage_lambda", type=float, default=0.0,
+                   help="protection 2: cost of activating an MLP neuron, proportional to the gradient it "
+                        "has accumulated (earlier phases + this one); 0 = off")
+    p.add_argument("--usage_no_accumulate", action="store_true",
+                   help="protection 2: costs from earlier phases only, not updated during this phase")
     p.add_argument("--replay_data", default=None, help="mix rows of this corpus into every batch (replay)")
     p.add_argument("--replay_frac", type=float, default=0.05, help="share of each batch taken from --replay_data")
     p.add_argument("--optimizer", default="adamw", choices=["adamw", "muon", "shampoo"])
@@ -351,6 +356,12 @@ def main():
         assert fisher, f"{args.importance_from} has no Fisher: make it with compute_memory.py --fisher"
         anchor = EWC(model, fisher, args.protect_lambda)
     head_freeze = HeadFreeze(model, args.freeze_heads) if args.freeze_heads else None
+    usage = None
+    if args.usage_lambda > 0:
+        usage = UsagePenalty(model, control, prior, args.usage_lambda, not args.usage_no_accumulate)
+        print(f"usage cost (protection 2): lambda={args.usage_lambda}, "
+              f"{'earlier phases' if prior else 'no earlier phase'}"
+              f"{' + accumulated during this phase' if usage.accumulate else ' only'}")
     replay, n_replay = None, 0
     if args.replay_data:
         replay = Corpus(args.data_dir, args.replay_data)
@@ -431,6 +442,8 @@ def main():
                 _, loss = train_model(x, y)
             (loss / args.grad_accum).backward()
         control.after_backward()  # records this task's gradient per neuron, masks frozen neurons
+        if usage is not None:
+            usage.update()
         if head_freeze is not None:
             head_freeze.after_backward()
         if anchor is not None:
@@ -449,7 +462,7 @@ def main():
         if it % 50 == 0:
             dt = (time.time() - t0) / 50
             t0 = time.time()
-            print(f"iter {it}: train loss {loss.item():.4f} lr {lr:.2e} {dt * 1000:.0f}ms/iter"
+            print(f"iter {it}: train loss {loss.item():.4f}{' (incl. usage cost)' if usage is not None else ''} lr {lr:.2e} {dt * 1000:.0f}ms/iter"
                   + (f" anchor penalty {anchor.penalty():.4f}" if anchor is not None else ""))
         if args.stop_at_loss is not None and it % args.stop_check_interval == 0:
             vl = val_loss(model, train_corpus, args, device, ctx)
