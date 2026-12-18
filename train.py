@@ -67,8 +67,20 @@ class BlockSchedule:
         for module in (model.transformer.wte, model.transformer.wpe, model.transformer.ln_f):
             module.requires_grad_(False)
 
-    def mask(self, step):
-        """One-based steps. None skips AdamW momentum, step counter and decay."""
+    def split_groups(self, opt):
+        """Split AdamW groups by block before the first step, keeping each decay policy."""
+        owners = {p: i for i, block in enumerate(self.blocks) for p in block.parameters()}
+        groups = []
+        for group in opt.param_groups:
+            by_block = {}
+            for p in group["params"]:
+                by_block.setdefault(owners[p], []).append(p)
+            for i, params in by_block.items():
+                groups.append(dict(group, params=params, block_index=i))
+        opt.param_groups[:] = groups
+
+    def select(self, step):
+        """One-based steps. Sample once per accumulated batch."""
         if self.mode == "alternate":
             active = range(step % 2, self.depth, 2)  # freeze odd-numbered blocks first
         elif self.mode == "random_half":
@@ -77,11 +89,33 @@ class BlockSchedule:
             active = [(-step) % self.depth]
         else:
             active = range(self.depth)
+        for i in active:
+            self.counts[i] += 1
+        return active
+
+    def mask(self, step):
+        """Original experiment: discard inactive gradients and pause their AdamW state."""
+        active = self.select(step)
         for i, block in enumerate(self.blocks):
-            if i in active:
-                self.counts[i] += 1
-            else:
+            if i not in active:
                 block.zero_grad(set_to_none=True)
+
+    def prepare_step(self, opt, step, lr, grad_clip):
+        """Advance all AdamW moments. Zero LR also disables decoupled decay."""
+        active = self.select(step)
+        for group in opt.param_groups:
+            group["lr"] = lr if group["block_index"] in active else 0.0
+        if grad_clip > 0:
+            # Match the diagnostic: keep the old active-only norm, applying the
+            # same scale to the other gradients before AdamW observes them.
+            params = (p for i in active for p in self.blocks[i].parameters())
+            norm = torch.nn.utils.clip_grad_norm_(params, grad_clip)
+            factor = (grad_clip / (norm + 1e-6)).clamp(max=1.)
+            for i, block in enumerate(self.blocks):
+                if i not in active:
+                    for p in block.parameters():
+                        if p.grad is not None:
+                            p.grad.mul_(factor)
 
 
 def get_args():
@@ -107,6 +141,8 @@ def get_args():
     p.add_argument("--freeze_shared", action="store_true", help="freeze all non-MLP parameters")
     p.add_argument("--block_schedule", choices=BlockSchedule.modes,
                    help="update selected whole blocks only, fixing embeddings, head and final norm")
+    p.add_argument("--skip_inactive_moments", action="store_true",
+                   help="reproduce the original block runs by pausing inactive AdamW state")
     p.add_argument("--protect", default="none", choices=["none", "anchor", "scale", "ewc",
                                                          "cov_step", "cov_cumulative", "cov_hard", "cov_probe"],
                    help="anchor: per-unit loss (--importance_from); ewc: per-weight loss (--importance_from "
@@ -166,6 +202,8 @@ def get_args():
     p.add_argument("--compile", action="store_true")
     p.add_argument("--seed", type=int, default=1337)
     args = p.parse_args()
+    if args.skip_inactive_moments and not args.block_schedule:
+        p.error("--skip_inactive_moments requires --block_schedule")
     if args.block_schedule and (args.protect != "none" or args.freeze_shared or args.freeze_neurons
                                 or args.freeze_heads or args.usage_lambda or args.optimizer != "adamw"):
         p.error("block schedules require AdamW without additional protection or partial freezes")
@@ -390,8 +428,11 @@ def main():
     model.to(device)
 
     schedule = BlockSchedule(model, args.block_schedule, args.seed) if args.block_schedule else None
+    continuous = schedule is not None and not args.skip_inactive_moments and schedule.mode != "all_blocks"
     if schedule:
         print(f"block schedule={schedule.mode}, embeddings, output head and final norm fixed")
+        if continuous:
+            print("AdamW moments updated on every accumulated batch for all blocks")
 
     if args.freeze_shared:
         for name, p in model.named_parameters():
@@ -482,6 +523,8 @@ def main():
     optimizers = build_optimizers(model, args.optimizer, args.lr, args.weight_decay, memory=memory,
                                   memory_weight=args.memory_weight, precond_every=args.precond_every,
                                   shampoo_root=args.shampoo_root)
+    if continuous:
+        schedule.split_groups(optimizers[0])
     train_model = torch.compile(model) if args.compile else model
 
     log_f = None if probe else open(os.path.join(args.out_dir, "log.jsonl"), "a")
@@ -503,6 +546,10 @@ def main():
                "old_grad_share": share, **(extra or {})}
         if schedule:
             rec["block_updates"] = schedule.counts
+            rec["block_moment_updates"] = [
+                int(optimizers[0].state.get(block.mlp.c_proj.weight, {}).get("step", 0))
+                for block in schedule.blocks
+            ]
         log_f.write(json.dumps(rec) + "\n")
         log_f.flush()
         return results
@@ -526,7 +573,7 @@ def main():
             with ctx:
                 _, loss = train_model(x, y)
             (loss / args.grad_accum).backward()
-        if schedule:
+        if schedule and not continuous:
             schedule.mask(it)  # before importance tracking and gradient clipping
         control.after_backward()  # records this task's gradient per neuron, masks frozen neurons
         if usage is not None:
@@ -535,7 +582,9 @@ def main():
             head_freeze.after_backward()
         if anchor is not None:
             anchor.add_grad()
-        if args.grad_clip > 0:
+        if continuous:
+            schedule.prepare_step(optimizers[0], it, lr, args.grad_clip)
+        elif args.grad_clip > 0:
             torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
         control.before_step()
         if projection is not None:

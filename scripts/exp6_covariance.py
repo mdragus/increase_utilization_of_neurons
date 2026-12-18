@@ -6,7 +6,8 @@ hard keeps only low-energy directions. attention applies the step filter to atte
 replay mixes English rows into training. ewc anchors each weight using English squared gradients.
 Experiment 7 fixes the embeddings, output head and final norm. alternate updates even then odd
 blocks, random_half samples half each step, reverse cycles from last to first, half_lr updates
-every block with half the learning rate.
+every block with half the learning rate. By default every block updates its AdamW
+moments each step, even when its weights stay fixed.
 """
 import argparse
 import hashlib
@@ -43,6 +44,8 @@ def arguments():
     p.add_argument("--device", default="cuda")
     p.add_argument("--runs", nargs="+", default=["probe"],
                    choices="probe baseline step cumulative hard attention replay ewc".split() + list(BLOCK_RUNS))
+    p.add_argument("--skip_inactive_moments", action="store_true",
+                   help="reproduce the original block schedules with paused AdamW moments")
     p.add_argument("--step", nargs="+", type=float, default=[.1, 1, 10, 100, 1000])
     p.add_argument("--cumulative", nargs="+", type=float, default=[1e-5, 1e-4, .001, .01])
     p.add_argument("--threshold", type=float, default=1e-5)
@@ -65,6 +68,8 @@ def arguments():
     p.add_argument("--metrics_only", action="store_true", help="skip Spanish checkpoints to save disk space")
     p.add_argument("--target", type=float, help="matched Spanish perplexity (default worst final)")
     a = p.parse_args()
+    if a.skip_inactive_moments and not set(a.runs).issubset(BLOCK_RUNS):
+        p.error("--skip_inactive_moments applies only to block runs")
     if a.final_eval_iters is None:
         a.final_eval_iters = a.eval_iters
     a.base, a.data_dir, a.out = a.base.resolve(), a.data_dir.resolve(), a.out.resolve()
@@ -196,8 +201,13 @@ def main():
             schedule, label = BLOCK_RUNS[mode]
             rates = ("3e-4", "3e-5") if mode == "half_lr" else normal_lr
             name = f"freeze-emb+head+finalnorm__{label}__lr{rates[0]}-minlr{rates[1]}"
+            flags = []
+            if a.skip_inactive_moments:
+                flags.append("--skip_inactive_moments")
+            elif schedule != "all_blocks":
+                name += "__adamw-moments-every-step"
             try:
-                fit(name, "--block_schedule", schedule, rates=rates)
+                fit(name, "--block_schedule", schedule, *flags, rates=rates)
             except subprocess.CalledProcessError as error:
                 print(f"FAILED {name}: {error}", flush=True)
                 failed.append(mode)

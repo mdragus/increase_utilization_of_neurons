@@ -334,9 +334,18 @@ internal norms.
 - `half_lr` updates every block with peak and minimum rates 3e-4 and 3e-5. The other
   three use 6e-4 and 6e-5.
 
-Backpropagation passes through skipped blocks. Their gradients are discarded after
-accumulation, before importance tracking and clipping, so AdamW skips decay and momentum
-updates too. Each log.jsonl evaluation includes cumulative `block_updates` in layer order.
+By default AdamW updates both moments for all blocks once per accumulated batch.
+Inactive blocks have learning rate zero, keeping their weights fixed including weight decay.
+The active blocks determine the clipping factor and all gradients receive that same factor.
+Gradient importance includes all observed gradients. The three new run names end in
+`__adamw-moments-every-step`. Pass `--skip_inactive_moments` to reproduce the original
+behavior and names, discarding inactive gradients before importance tracking and clipping.
+The all-block control is unchanged. Each log.jsonl evaluation records `block_updates`
+and AdamW's actual `block_moment_updates` for one representative weight per block.
+
+To run just the three updated schedules, use
+`RUNS="alternate random_half reverse" ./scripts/exp7_blocks.sh` with the same environment.
+
 The launcher compares English perplexity at the worst final Spanish perplexity across
 successful runs. Set TARGET=12 to check the earlier Spanish benchmark instead. Runs that
 miss a fixed target are marked `never`. Repeating a launch skips completed arms.

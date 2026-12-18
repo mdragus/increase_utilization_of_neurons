@@ -1,3 +1,4 @@
+import copy
 import unittest
 
 import torch
@@ -58,6 +59,54 @@ class BlockScheduleTests(unittest.TestCase):
                 self.assertEqual(opt.state.get(weight, {}).get("step", 0), schedule.counts[i])
                 self.assertEqual(torch.equal(before[weight], weight), i % 2 != step % 2)
         self.assertEqual(schedule.counts, [1, 2, 1, 2])
+
+    def test_every_batch_moments_match_full_step_with_inactive_weights_restored(self):
+        # The reference takes a normal AdamW step, then restores only skipped
+        # weights. Its moments and step counters must match for every parameter.
+        for mode in ("alternate", "random_half", "reverse"):
+            with self.subTest(mode=mode):
+                model = copy.deepcopy(self.model)
+                schedule = BlockSchedule(model, mode, seed=23)
+                ref = copy.deepcopy(model)
+                opt = model.configure_optimizer(0.1, 0.01, (0.9, 0.95))
+                other = ref.configure_optimizer(0.1, 0.01, (0.9, 0.95))
+                schedule.split_groups(opt)
+                for step in range(1, 9):
+                    lr = step * 0.001
+                    for group in other.param_groups:
+                        group["lr"] = lr
+                    for p, q in zip(model.parameters(), ref.parameters()):
+                        if p.requires_grad:
+                            p.grad = torch.randn_like(p)
+                            q.grad = p.grad.clone()
+                    before = schedule.counts.copy()
+                    clip = 0.0 if step % 2 else 1.0
+                    schedule.prepare_step(opt, step, lr, clip)
+                    active = [i for i, n in enumerate(schedule.counts) if n > before[i]]
+                    # Independent norm reductions can round differently on earlier
+                    # active steps. Check exact freezing against this model's own copy.
+                    inactive = {p: p.detach().clone() for i, b in enumerate(model.transformer.h)
+                                if i not in active for p in b.parameters()}
+                    saved = {q: q.detach().clone() for i, b in enumerate(ref.transformer.h)
+                             if i not in active for q in b.parameters()}
+                    if clip:
+                        norm = torch.cat([q.grad.flatten() for i in active
+                                          for q in ref.transformer.h[i].parameters()]).norm()
+                        for q in ref.transformer.h.parameters():
+                            q.grad.mul_(min(1., clip / (norm + 1e-6)))
+                    opt.step()
+                    other.step()
+                    with torch.no_grad():
+                        for q, old in saved.items():
+                            q.copy_(old)
+                    for p, q in zip(model.parameters(), ref.parameters()):
+                        torch.testing.assert_close(p, q)
+                        if p in inactive:
+                            self.assertTrue(torch.equal(p, inactive[p]))
+                        if p.requires_grad:
+                            self.assertEqual(opt.state[p]["step"].item(), step)
+                            for key in ("exp_avg", "exp_avg_sq"):
+                                torch.testing.assert_close(opt.state[p][key], other.state[q][key])
 
 
 if __name__ == "__main__":
