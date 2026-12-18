@@ -35,6 +35,7 @@ import argparse
 import json
 import math
 import os
+import random
 import time
 from contextlib import nullcontext
 
@@ -45,6 +46,42 @@ from model import GPT, GPTConfig
 from neuron_control import NeuronControl
 from optim import build_optimizers
 from protection import EWC, HeadFreeze, UnitAnchor, UsagePenalty, build_units
+
+
+class BlockSchedule:
+    """Update selected transformer blocks after a full accumulated backward pass."""
+
+    modes = ("alternate", "random_half", "reverse", "all_blocks")
+
+    def __init__(self, model, mode, seed):
+        self.blocks = list(model.transformer.h)
+        self.depth = len(self.blocks)
+        if mode not in self.modes:
+            raise ValueError(f"unknown block schedule: {mode}")
+        if mode in ("alternate", "random_half") and self.depth % 2:
+            raise ValueError("half-block schedules need an even number of layers")
+        self.mode = mode
+        self.rng = random.Random(seed)  # independent of data sampling and dropout
+        self.counts = [0] * self.depth
+        # wte is also the output head. Keep all non-block parameters fixed in every arm.
+        for module in (model.transformer.wte, model.transformer.wpe, model.transformer.ln_f):
+            module.requires_grad_(False)
+
+    def mask(self, step):
+        """One-based steps. None skips AdamW momentum, step counter and decay."""
+        if self.mode == "alternate":
+            active = range(step % 2, self.depth, 2)  # freeze odd-numbered blocks first
+        elif self.mode == "random_half":
+            active = self.rng.sample(range(self.depth), self.depth // 2)
+        elif self.mode == "reverse":
+            active = [(-step) % self.depth]
+        else:
+            active = range(self.depth)
+        for i, block in enumerate(self.blocks):
+            if i in active:
+                self.counts[i] += 1
+            else:
+                block.zero_grad(set_to_none=True)
 
 
 def get_args():
@@ -68,6 +105,8 @@ def get_args():
     p.add_argument("--freeze_heads", default=None, help="fraction range of attention heads to freeze, e.g. 0.8:1.0")
     p.add_argument("--zero_frozen_out", action="store_true", help="start frozen neurons'/heads' output weights at 0")
     p.add_argument("--freeze_shared", action="store_true", help="freeze all non-MLP parameters")
+    p.add_argument("--block_schedule", choices=BlockSchedule.modes,
+                   help="update selected whole blocks only, fixing embeddings, head and final norm")
     p.add_argument("--protect", default="none", choices=["none", "anchor", "scale", "ewc",
                                                          "cov_step", "cov_cumulative", "cov_hard", "cov_probe"],
                    help="anchor: per-unit loss (--importance_from); ewc: per-weight loss (--importance_from "
@@ -127,6 +166,9 @@ def get_args():
     p.add_argument("--compile", action="store_true")
     p.add_argument("--seed", type=int, default=1337)
     args = p.parse_args()
+    if args.block_schedule and (args.protect != "none" or args.freeze_shared or args.freeze_neurons
+                                or args.freeze_heads or args.usage_lambda or args.optimizer != "adamw"):
+        p.error("block schedules require AdamW without additional protection or partial freezes")
     cov = args.protect.startswith("cov_")
     if args.protect_units is None:
         args.protect_units = "mlp,attn,emb" if cov else "mlp"
@@ -347,6 +389,10 @@ def main():
         print(f"loaded {args.init_from} (earlier phases: {[h['data'] for h in history]})")
     model.to(device)
 
+    schedule = BlockSchedule(model, args.block_schedule, args.seed) if args.block_schedule else None
+    if schedule:
+        print(f"block schedule={schedule.mode}, embeddings, output head and final norm fixed")
+
     if args.freeze_shared:
         for name, p in model.named_parameters():
             if ".mlp." not in name:
@@ -455,6 +501,8 @@ def main():
             print(f"  old-neuron grad share/layer {fmt_layers(share)}")
         rec = {"iter": it, "train_data": args.data, "eval": results, "selectivity": sel,
                "old_grad_share": share, **(extra or {})}
+        if schedule:
+            rec["block_updates"] = schedule.counts
         log_f.write(json.dumps(rec) + "\n")
         log_f.flush()
         return results
@@ -478,6 +526,8 @@ def main():
             with ctx:
                 _, loss = train_model(x, y)
             (loss / args.grad_accum).backward()
+        if schedule:
+            schedule.mask(it)  # before importance tracking and gradient clipping
         control.after_backward()  # records this task's gradient per neuron, masks frozen neurons
         if usage is not None:
             usage.update()

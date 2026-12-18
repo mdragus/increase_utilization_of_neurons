@@ -4,6 +4,9 @@ probe measures how much of plain AdamW survives each filter, without training a 
 baseline is plain AdamW. step filters individual updates, cumulative filters drift from English.
 hard keeps only low-energy directions. attention applies the step filter to attention alone.
 replay mixes English rows into training. ewc anchors each weight using English squared gradients.
+Experiment 7 fixes the embeddings, output head and final norm. alternate updates even then odd
+blocks, random_half samples half each step, reverse cycles from last to first, half_lr updates
+every block with half the learning rate.
 """
 import argparse
 import hashlib
@@ -20,6 +23,13 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from activation_cov import fingerprint
 
+BLOCK_RUNS = {
+    "alternate": ("alternate", "update-even-then-odd-blocks"),
+    "random_half": ("random_half", "update-random50pct-blocks"),
+    "reverse": ("reverse", "update-one-block-last-to-first"),
+    "half_lr": ("all_blocks", "update-all-blocks"),
+}
+
 
 def run(*cmd):
     subprocess.run([sys.executable, "-B", "-u", *map(str, cmd)], cwd=ROOT, check=True)
@@ -32,7 +42,7 @@ def arguments():
     p.add_argument("--out", type=Path, default=Path.home() / "cov-runs")
     p.add_argument("--device", default="cuda")
     p.add_argument("--runs", nargs="+", default=["probe"],
-                   choices="probe baseline step cumulative hard attention replay ewc".split())
+                   choices="probe baseline step cumulative hard attention replay ewc".split() + list(BLOCK_RUNS))
     p.add_argument("--step", nargs="+", type=float, default=[.1, 1, 10, 100, 1000])
     p.add_argument("--cumulative", nargs="+", type=float, default=[1e-5, 1e-4, .001, .01])
     p.add_argument("--threshold", type=float, default=1e-5)
@@ -93,6 +103,8 @@ def main():
     a = arguments()
     ckpt = torch.load(a.base, map_location="cpu", weights_only=False)
     config = ckpt["config"]
+    if config["n_layer"] % 2 and set(a.runs) & {"alternate", "random_half"}:
+        raise SystemExit("half-block schedules need an even number of layers")
     for key in ("n_layer", "n_head", "n_embd"):
         expected = getattr(a, key)
         if expected is not None and expected != config[key]:
@@ -121,7 +133,8 @@ def main():
     cache.mkdir(parents=True, exist_ok=True)
     common = ["--data_dir", a.data_dir, "--device", a.device]
     train = [*common, "--data", "spanish", "--init_from", a.base, "--batch_size", a.batch_size,
-             "--grad_accum", a.grad_accum, "--lr", "6e-4", "--min_lr", "6e-5", *tags]
+             "--grad_accum", a.grad_accum, *tags]
+    normal_lr = ("6e-4", "6e-5")
     if a.compile:
         train.append("--compile")
 
@@ -146,7 +159,8 @@ def main():
         grid = sorted(set(a.step + a.cumulative))
         grid_id = hashlib.sha256(str(grid).encode()).hexdigest()[:10]
         dest = cache / f"es-probe-{scale}-{settings}-{a.probe_steps}steps-cutoff{a.threshold:g}-grid{grid_id}"
-        run("train.py", *train, "--out_dir", dest, "--protect", "cov_probe", *cov,
+        run("train.py", *train, "--lr", normal_lr[0], "--min_lr", normal_lr[1],
+            "--out_dir", dest, "--protect", "cov_probe", *cov,
             "--max_iters", a.probe_steps, "--cov_threshold", a.threshold,
             "--cov_probe_lambdas", *grid)
         print("Per-matrix diagnostic:", dest / "probe.json", flush=True)
@@ -158,14 +172,15 @@ def main():
         train.append("--metrics_only")
     finished = []
 
-    def fit(name, *opts):
+    def fit(name, *opts, rates=normal_lr):
         dest = out / f"es{a.epochs:g}ep__{name}"
         print(dest.name, flush=True)
         if not (dest / "complete").exists():
             if dest.exists():
                 # Preserve an interrupted run without appending duplicate evals.
                 dest.rename(dest.with_name(dest.name + f".interrupted-{time.time_ns()}"))
-            run("train.py", *train, "--out_dir", dest, "--epochs", a.epochs,
+            run("train.py", *train, "--lr", rates[0], "--min_lr", rates[1],
+                "--out_dir", dest, "--epochs", a.epochs,
                 "--eval_data", "english_wiki,spanish", "--eval_interval", a.eval_interval,
                 "--eval_iters", a.eval_iters, "--final_eval_iters", a.final_eval_iters, *opts)
             (dest / "complete").touch()
@@ -173,9 +188,19 @@ def main():
             print("Already complete, skipping", flush=True)
         finished.append(dest)
 
+    failed = []
     for mode in dict.fromkeys(a.runs):
         if mode == "baseline":
             fit("nothing-protected")
+        elif mode in BLOCK_RUNS:
+            schedule, label = BLOCK_RUNS[mode]
+            rates = ("3e-4", "3e-5") if mode == "half_lr" else normal_lr
+            name = f"freeze-emb+head+finalnorm__{label}__lr{rates[0]}-minlr{rates[1]}"
+            try:
+                fit(name, "--block_schedule", schedule, rates=rates)
+            except subprocess.CalledProcessError as error:
+                print(f"FAILED {name}: {error}", flush=True)
+                failed.append(mode)
         elif mode in ("step", "cumulative", "attention"):
             method = "step" if mode == "attention" else mode
             units = "attn" if mode == "attention" else "mlp+attn+emb"
@@ -198,6 +223,8 @@ def main():
         target = a.target or max(json.loads((d / "final.json").read_text())["final"]["spanish"]["ppl"]
                                  for d in finished)
         run("compare_matched.py", *finished, "--old", "english_wiki", "--new", "spanish", "--target", target)
+    if failed:
+        raise SystemExit(f"Failed block runs: {', '.join(failed)}")
 
 
 if __name__ == "__main__":

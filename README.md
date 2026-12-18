@@ -309,3 +309,34 @@ trajectory or guarantee English retention. Check the matched English perplexity 
 English training samples are used to build memory and for replay only. Validation uses both languages.
 
 Run the algebra tests with `python -m unittest discover -s tests -v`.
+
+### Experiment 7 — which transformer blocks should update together?
+
+Run from the directory with the English checkpoint and data. Only OUT needs to be writable.
+
+```bash
+BASE=out/m130_exp1/1_english_wiki/ckpt.pt OUT="$HOME/block-runs" \
+  BATCH=16 GRAD_ACCUM=4 COMPILE=1 ./scripts/exp7_blocks.sh
+```
+
+The default RUNS order is `alternate random_half reverse half_lr`. Each run starts from the
+same English checkpoint and trains on Spanish for one epoch with AdamW. No replay or
+covariance penalty is used. Token and position embeddings, the tied vocabulary head and
+the final norm stay fixed across all four arms. A block includes attention, MLP and both
+internal norms.
+
+- `alternate` updates even-numbered blocks first (numbered from 1), then odd ones.
+- `random_half` samples exactly half the blocks without replacement each step using a
+  separate seeded generator. Both half schedules require an even depth.
+- `reverse` updates one block per optimizer step, cycling from last to first. Each step
+  uses a fresh accumulated batch. On a 12-block model each block gets about 1/12 as
+  many updates as the all-block control.
+- `half_lr` updates every block with peak and minimum rates 3e-4 and 3e-5. The other
+  three use 6e-4 and 6e-5.
+
+Backpropagation passes through skipped blocks. Their gradients are discarded after
+accumulation, before importance tracking and clipping, so AdamW skips decay and momentum
+updates too. Each log.jsonl evaluation includes cumulative `block_updates` in layer order.
+The launcher compares English perplexity at the worst final Spanish perplexity across
+successful runs. Set TARGET=12 to check the earlier Spanish benchmark instead. Runs that
+miss a fixed target are marked `never`. Repeating a launch skips completed arms.
