@@ -45,9 +45,13 @@ if not curves:
     raise SystemExit("no runs with logs found")
 target = args.target or max(pts[-1][1] for pts in curves.values())
 print(f"target {args.new} perplexity: {target:.2f}\n")
-print(f"{'run':<40} {'step':>7} {args.old + ' ppl':>18} {'final ' + args.new:>14} {'final ' + args.old:>18}")
+width = max(40, max(map(len, curves)))
+print(f"{'run':<{width}} {'step':>7} {args.old + ' ppl':>18} {'final ' + args.new:>14} {'final ' + args.old:>18}")
 rows = []
 for name, pts in curves.items():
+    if pts[0][1] <= target:
+        rows.append((name, (pts[0][0], pts[0][2]), pts[-1]))
+        continue
     hit = None
     for (i0, n0, o0), (i1, n1, o1) in zip(pts, pts[1:]):
         if n1 <= target <= n0:
@@ -59,5 +63,7 @@ for name, pts in curves.items():
 rows.sort(key=lambda r: r[1][1] if r[1] else float("inf"))
 for name, hit, last in rows:
     step, old = (f"{hit[0]:.0f}", f"{hit[1]:.1f}") if hit else ("never", "-")
-    print(f"{name:<40} {step:>7} {old:>18} {last[1]:>14.2f} {last[2]:>18.1f}")
+    print(f"{name:<{width}} {step:>7} {old:>18} {last[1]:>14.2f} {last[2]:>18.1f}")
+if any(hit and hit[0] == 0 for _, hit, _ in rows):
+    print("At least one run already met the target before training. Use a lower --target to measure learning.")
 print(f"\nlower '{args.old} ppl' = less forgetting for the same amount of {args.new} learned")

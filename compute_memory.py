@@ -32,6 +32,8 @@ p.add_argument("--out", required=True)
 p.add_argument("--batches", type=int, default=200)
 p.add_argument("--batch_size", type=int, default=32)
 p.add_argument("--no_stats", action="store_true", help="only per-unit importance, no Shampoo matrices")
+p.add_argument("--act_cov", action="store_true",
+               help="forward-only activation second moments, stored as reusable eigenpairs instead of gradient stats")
 p.add_argument("--fisher", action="store_true",
                help="also save the per-weight Fisher (mean squared gradient) for train.py --protect ewc")
 p.add_argument("--keep_frozen_importance", action="store_true",
@@ -53,6 +55,29 @@ corpus = Corpus(args.data_dir, args.data)
 if ckpt.get("domain_tags"):
     base = 50257 if corpus.meta["tokenizer"] == "gpt2" else 256
     corpus.tag_id = base + ckpt["domain_tags"].index(args.data)
+
+if args.act_cov:
+    from activation_cov import collect, fingerprint
+
+    if args.fisher or args.batches < 1 or args.batch_size < 1:
+        p.error("--act_cov needs positive batches and batch size, and is separate from --fisher")
+    if ckpt.get("tokenizer", corpus.meta["tokenizer"]) != corpus.meta["tokenizer"]:
+        p.error("checkpoint and activation corpus need the same tokenizer")
+    if device == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = False
+    generator = torch.Generator().manual_seed(1)
+
+    def batches():
+        for i in range(args.batches):
+            yield corpus.batch("train", args.batch_size, model.config.block_size, device, generator)[0]
+            if (i + 1) % 50 == 0:
+                print(f"{i + 1}/{args.batches} activation batches")
+
+    cov = collect(model, batches())
+    torch.save({"act_cov": cov, "sha256": fingerprint(args.ckpt), "source_ckpt": args.ckpt,
+                "data": args.data, "batches": args.batches, "batch_size": args.batch_size}, args.out)
+    print(f"saved activation spectra to {args.out}")
+    raise SystemExit(0)
 
 groups = build_units(model, "mlp,attn,emb")
 blocks = [] if args.no_stats else matrix_blocks(model)

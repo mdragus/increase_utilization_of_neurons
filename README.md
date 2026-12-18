@@ -182,3 +182,130 @@ checkpoints:
 ```bash
 python neuron_selectivity.py out/exp1_frozen_half/*/ckpt.pt
 ```
+
+## Experiment 6 · Activation covariance on a 4090
+
+The launcher expects an English Wikipedia checkpoint and prepared `english_wiki` and
+`spanish` directories with `meta.json`, `train.bin` and `val.bin`. It reads these inputs
+without modifying them. Use a writable output directory outside the read-only mount.
+Only PyTorch with CUDA and NumPy are needed for prepared data.
+
+### RunPod quick start
+
+For a pod with an existing checkout, fetch main and put the code in a separate
+writable working tree. This leaves the existing branch and data symlinks untouched.
+
+```bash
+cd ~/increase_utilization_of_neurons
+git fetch origin main
+git worktree add --detach /root/cov-code FETCH_HEAD
+df -h /root
+```
+
+If already using the updated source, use that directory in place of /root/cov-code.
+
+### Bash launcher with experiment 5 settings
+
+Run this from the mounted project directory containing `data/` and `out/`. The code can
+live elsewhere. Adjust the first line if your mounted project has a different path.
+
+```bash
+cd /workspace
+set -o pipefail
+BASE=out/m130_exp1/1_english_wiki/ckpt.pt OUT=/root/cov-runs RUNS="probe" \
+  N_LAYER=12 N_HEAD=10 N_EMBD=640 N=2560 BATCH=16 GRAD_ACCUM=4 \
+  bash /root/cov-code/scripts/exp6_covariance.sh 2>&1 | tee /root/cov-probe.log
+
+BASE=out/m130_exp1/1_english_wiki/ckpt.pt OUT=/root/cov-runs RUNS="baseline step cumulative hard" \
+  STEP_LAMBDAS=1 CUMULATIVE_LAMBDAS=0.001 BATCH=16 GRAD_ACCUM=4 METRICS_ONLY=1 \
+  bash /root/cov-code/scripts/exp6_covariance.sh 2>&1 | tee /root/cov-pilot.log
+```
+
+The Bash defaults match the 16 × 4 setup with `COMPILE=1` and `FINAL_EVAL_ITERS=200`.
+The optional architecture variables check the checkpoint, with `2*N` MLP neurons.
+Use `DATA_DIR` for a different data path. Omit `METRICS_ONLY=1` to keep Spanish weights.
+The Python interface below has independent defaults.
+
+### Python launcher
+
+From the extracted source directory, run `cd /root/cov-code` if needed.
+
+In Bash, adjust the two mounted paths below to match your files. The default probe
+samples 200 random English batches of 8 windows, computes the eigendecompositions
+once, then measures 8 unfiltered Spanish AdamW steps. It writes a per-matrix
+`probe.json` and prints its path. No checkpoint is trained to completion in this stage.
+
+```bash
+BASE=/workspace/out/m130_exp1/1_english_wiki/ckpt.pt
+DATA=/workspace/data
+OUT=/root/cov-runs
+mkdir -p "$OUT"
+export TORCHINDUCTOR_CACHE_DIR="$OUT/inductor" TRITON_CACHE_DIR="$OUT/triton"
+covrun() {
+  python -B -u scripts/exp6_covariance.py --base "$BASE" --data_dir "$DATA" --out "$OUT" "$@"
+}
+covrun --runs probe
+```
+
+Start with a four-run comparison. Each run starts at the original English checkpoint.
+Use a terminal multiplexer if you plan to disconnect. Define the function inside that session.
+
+```bash
+set -o pipefail
+covrun --metrics_only --runs baseline step cumulative hard --step 1 --cumulative 0.001 \
+  2>&1 | tee "$OUT/pilot.log"
+```
+
+The full comparison reuses completed runs with the same settings. The step and
+attention-only sweeps default to 0.1, 1, 10, 100, 1000. Cumulative defaults to
+0.00001, 0.0001, 0.001, 0.01. Pass `--step` and `--cumulative` to narrow these grids.
+For a raw second-moment ablation add `--raw`. Add `--compile` to opt into torch.compile.
+
+```bash
+covrun --metrics_only --runs baseline step cumulative hard attention replay ewc \
+  2>&1 | tee "$OUT/sweep.log"
+```
+
+- `baseline` trains with AdamW alone. `step` filters AdamW's complete update, including weight decay.
+  `cumulative` applies the same filter to total displacement from the English checkpoint.
+  `attention` uses step protection only on attention. No extra loss is added in these modes.
+- `hard` retains directions at or below `--threshold` (default 1e-5). This is a numerical
+  cutoff. A full-rank matrix can have no retained directions. LayerNorm and biases remain trainable.
+- `replay` mixes English rows into Spanish batches. Nominal 5% and 20% become 6.25% and
+  18.75% with the default 16 rows. Use `--batch_size 20` for exact fractions, consistently across runs.
+  `ewc` uses a per-weight Fisher anchor with lambda 10 by default. The Fisher is computed separately.
+- Defaults are 16 rows, 2 gradient accumulation steps, one Spanish epoch, 50 evaluation
+  batches every 250 steps and AdamW with a 6e-4 to 6e-5 schedule. If memory is tight,
+  use `--batch_size 8 --grad_accum 4` for all runs. The checkpoint determines context length.
+- The launcher compares the selected runs at the worst final Spanish perplexity by default.
+  If a run stalls near initialization, rerun the same command with `--target 15` (replace
+  15 with a meaningful Spanish perplexity). Runs that do not reach the target show `never`.
+- `--metrics_only` saves logs and final metrics without Spanish weights. Omit it for
+  checkpoint-producing runs in a separate directory. Completed runs are skipped. Interrupted
+  runs are kept separately and restart from the English checkpoint. Use a fresh `--out` if
+  changing the training implementation. Copy results to persistent storage before removing the pod.
+
+### What is stored and measured
+
+`compute_memory.py --act_cov` is a forward-only alternative to the Fisher and Shampoo
+passes. The file stores eigenpairs of each uncentered second moment and token/position
+frequencies. A checkpoint digest prevents accidentally applying another base model's memory.
+Q, K and V use the same input. The attention output and both MLP matrices have separate
+statistics. Frozen English units are included because their activations can affect English.
+
+Each spectrum is divided by its own mean unless `--cov_raw` is passed to `train.py`.
+A direction of energy s gets gain 1 / (1 + lambda * s). For the tied token weight, s is
+the sum of the row's input frequency and the final hidden-state eigenvalue. Position
+embeddings use just their lookup frequencies. `train.py` accepts `--protect cov_step`,
+`cov_cumulative`, `cov_hard` or `cov_probe` with `--importance_from <cov.pt>` and
+`--protect_units mlp,attn,emb` (the covariance default). Use `--protect_lambda` for soft
+modes and `--cov_threshold` for hard projection. Partial freezing during this phase is
+incompatible with mixing columns.
+
+The probe reports the mean gain and the norm of filtered updates divided by the norm
+of the actual unprotected updates, pooling squared norms across steps and protected
+parameters. It measures immediate step filtering. It cannot predict the cumulative
+trajectory or guarantee English retention. Check the matched English perplexity for that.
+English training samples are used to build memory and for replay only. Validation uses both languages.
+
+Run the algebra tests with `python -m unittest discover -s tests -v`.

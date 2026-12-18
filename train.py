@@ -13,6 +13,8 @@ Neuron options (see neuron_control.py and run_experiment.sh):
   --freeze_shared             freeze everything except the MLPs (attention, embeddings, norms)
   --protect anchor|scale --protect_lambda X
                               protect units that received gradient in earlier phases
+  --protect cov_step|cov_cumulative|cov_hard|cov_probe --importance_from <act_cov.pt>
+                              filter optimizer steps, or measure retention on plain steps
   --protect_units mlp,attn,emb  which units the anchor covers (default mlp); attn/emb need
                               --importance_from <memory.pt> from compute_memory.py
   --optimizer adamw|muon|shampoo  optimizer for the hidden matrices (others always AdamW)
@@ -52,6 +54,7 @@ def get_args():
     p.add_argument("--eval_data", default=None, help="comma-separated corpora to evaluate on (default: --data)")
     p.add_argument("--data_dir", default="data")
     p.add_argument("--out_dir", default="out/run")
+    p.add_argument("--metrics_only", action="store_true", help="save eval logs and final.json, skip ckpt.pt")
     p.add_argument("--init_from", default="scratch", help="'scratch' or path to a ckpt.pt")
     # model (ignored when --init_from is a checkpoint)
     p.add_argument("--n_layer", type=int, default=6)
@@ -65,18 +68,22 @@ def get_args():
     p.add_argument("--freeze_heads", default=None, help="fraction range of attention heads to freeze, e.g. 0.8:1.0")
     p.add_argument("--zero_frozen_out", action="store_true", help="start frozen neurons'/heads' output weights at 0")
     p.add_argument("--freeze_shared", action="store_true", help="freeze all non-MLP parameters")
-    p.add_argument("--protect", default="none", choices=["none", "anchor", "scale", "ewc"],
+    p.add_argument("--protect", default="none", choices=["none", "anchor", "scale", "ewc",
+                                                         "cov_step", "cov_cumulative", "cov_hard", "cov_probe"],
                    help="anchor: per-unit loss (--importance_from); ewc: per-weight loss (--importance_from "
                         "a compute_memory.py --fisher file); scale: smaller updates for used MLP neurons")
     p.add_argument("--protect_lambda", type=float, default=0.0)
     for kind in ("mlp", "attn", "emb"):
         p.add_argument(f"--protect_lambda_{kind}", type=float, default=None,
                        help=f"anchor strength for {kind} units (default: --protect_lambda)")
-    p.add_argument("--protect_units", default="mlp", help="anchor units: comma list of mlp, attn, emb")
+    p.add_argument("--protect_units", help="default mlp for anchor, mlp,attn,emb for covariance")
+    p.add_argument("--cov_raw", action="store_true", help="skip mean-eigenvalue normalization")
+    p.add_argument("--cov_threshold", type=float, default=1e-5, help="cov_hard keeps eigenvalues <= this")
+    p.add_argument("--cov_probe_lambdas", nargs="+", type=float, default=[0.1, 1, 10, 100, 1000])
     p.add_argument("--uniform_importance", action="store_true",
                    help="anchor control: give every unit the same importance (plain L2 pull to the start)")
     p.add_argument("--importance_from", default=None,
-                   help="memory.pt from compute_memory.py (default: MLP importance from the training history)")
+                   help="compute_memory.py output (--act_cov for covariance, --fisher for EWC)")
     p.add_argument("--usage_lambda", type=float, default=0.0,
                    help="protection 2: cost of activating an MLP neuron, proportional to the gradient it "
                         "has accumulated (earlier phases + this one); 0 = off")
@@ -119,7 +126,18 @@ def get_args():
     p.add_argument("--device", default="auto", help="auto | cpu | cuda | mps")
     p.add_argument("--compile", action="store_true")
     p.add_argument("--seed", type=int, default=1337)
-    return p.parse_args()
+    args = p.parse_args()
+    cov = args.protect.startswith("cov_")
+    if args.protect_units is None:
+        args.protect_units = "mlp,attn,emb" if cov else "mlp"
+    if cov and (args.freeze_neurons or args.freeze_heads):
+        p.error("partial freezing conflicts with mixing update columns in covariance protection")
+    if args.protect == "cov_probe" and (args.max_iters < 1 or args.epochs is not None):
+        p.error("use a positive --max_iters without --epochs for cov_probe")
+    if cov and (args.uniform_importance or any(getattr(args, f"protect_lambda_{k}") is not None
+                                              for k in ("mlp", "attn", "emb"))):
+        p.error("uniform importance and per-kind lambdas apply only to anchor")
+    return args
 
 
 def pick_device(name):
@@ -271,12 +289,15 @@ def fmt_layers(xs):
 
 def main():
     args = get_args()
+    is_cov = args.protect.startswith("cov_")
+    probe = args.protect == "cov_probe"
     torch.manual_seed(args.seed)
     device = pick_device(args.device)
     os.makedirs(args.out_dir, exist_ok=True)
 
     if device == "cuda":
-        torch.backends.cuda.matmul.allow_tf32 = True
+        # Keep post-step projections in FP32, especially for cumulative displacement.
+        torch.backends.cuda.matmul.allow_tf32 = not is_cov
         torch.backends.cudnn.allow_tf32 = True
     use_bf16 = device == "cuda" and torch.cuda.is_bf16_supported()
     ctx = torch.autocast(device_type="cuda", dtype=torch.bfloat16) if use_bf16 else nullcontext()
@@ -316,6 +337,8 @@ def main():
         history = []
     else:
         config = GPTConfig(**ckpt["config"])
+        if is_cov and ckpt.get("tokenizer", train_corpus.meta["tokenizer"]) != train_corpus.meta["tokenizer"]:
+            raise ValueError("covariance checkpoint and training corpus need the same tokenizer")
         model = GPT(config)
         model.load_state_dict(ckpt["model"])
         history = ckpt.get("history", [])
@@ -336,6 +359,19 @@ def main():
     control = NeuronControl(model, freeze=args.freeze_neurons, prior_importance=prior,
                             protect="scale" if args.protect == "scale" else "none", lam=args.protect_lambda)
     anchor = None
+    projection = None
+    if is_cov:
+        from activation_cov import CovProbe, CovProtection, load_cov
+
+        cov = load_cov(args.importance_from, args.init_from)
+        if probe:
+            projection = CovProbe(model, cov, args.protect_units, args.cov_probe_lambdas,
+                                  args.cov_threshold, args.cov_raw)
+        else:
+            projection = CovProtection(model, cov, args.protect_units, args.protect, args.protect_lambda,
+                                       args.cov_threshold, args.cov_raw)
+        del cov
+        print(f"activation covariance: raw={args.cov_raw}, hard cutoff={args.cov_threshold}")
     if args.protect == "anchor":
         if args.importance_from:
             importance = torch.load(args.importance_from, map_location="cpu", weights_only=False)["importance"]
@@ -388,7 +424,7 @@ def main():
           f"mlp neurons/layer={n_mlp} frozen={int(control.frozen.sum())} "
           + (f"frozen heads/layer={len(head_freeze.heads)}/{config.n_head} " if head_freeze else "") +
           f"trainable={sum(p.numel() for p in model.parameters() if p.requires_grad) / 1e6:.2f}M "
-          f"protect={args.protect}(lambda={args.protect_lambda}, units={ {'anchor': args.protect_units, 'ewc': 'weights'}.get(args.protect, 'mlp')}) "
+          f"protect={args.protect}(lambda={args.protect_lambda}, units={'weights' if args.protect == 'ewc' else args.protect_units}) "
           f"optimizer={args.optimizer}" + (f" memory_weight={args.memory_weight}" if memory else ""))
 
     if args.epochs is not None:
@@ -402,7 +438,7 @@ def main():
                                   shampoo_root=args.shampoo_root)
     train_model = torch.compile(model) if args.compile else model
 
-    log_f = open(os.path.join(args.out_dir, "log.jsonl"), "a")
+    log_f = None if probe else open(os.path.join(args.out_dir, "log.jsonl"), "a")
 
     def run_eval(it, extra=None):
         results, sel = evaluate(model, eval_corpora, args, device, ctx, control)
@@ -423,8 +459,9 @@ def main():
         log_f.flush()
         return results
 
-    print(f"iter 0 (before training on {args.data})")
-    start_eval = run_eval(0)
+    if not probe:
+        print(f"iter 0 (before training on {args.data})")
+        start_eval = run_eval(0)
 
     reached, it = False, 0
     t0 = time.time()
@@ -451,14 +488,20 @@ def main():
         if args.grad_clip > 0:
             torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
         control.before_step()
+        if projection is not None:
+            projection.before_step()
         for opt in optimizers:
             opt.step()
+        if projection is not None:
+            projection.after_step()
         control.after_step()
         if head_freeze is not None:
             head_freeze.after_step()
         for opt in optimizers:
             opt.zero_grad(set_to_none=True)
 
+        if probe:
+            continue
         if it % 50 == 0:
             dt = (time.time() - t0) / 50
             t0 = time.time()
@@ -474,6 +517,12 @@ def main():
             print(f"iter {it} eval")
             run_eval(it)
 
+    if probe:
+        report = projection.report()
+        with open(os.path.join(args.out_dir, "probe.json"), "w") as f:
+            json.dump({"steps": it, "args": vars(args), "results": report}, f, indent=2, allow_nan=False)
+        return
+
     print(f"iter {it} final eval")
     if args.final_eval_iters:
         args.eval_iters = args.final_eval_iters
@@ -482,6 +531,9 @@ def main():
         json.dump({"iters": it, "train_data": args.data, "stop_at_loss": args.stop_at_loss,
                    "reached_target": reached, "start": start_eval, "final": final,
                    "args": vars(args)}, f, indent=2)
+    if args.metrics_only:
+        log_f.close()
+        return
 
     # neuron stats on the training corpus + the gradient importance of this phase, so a later
     # phase knows which neurons this one used
